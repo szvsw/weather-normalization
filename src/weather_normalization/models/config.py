@@ -14,6 +14,7 @@ explored, which keeps models robust on sparse monthly data.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -50,6 +51,14 @@ class SelectionCriterion(StrEnum):
     BIC = "bic"
     CV_RMSE = "cv_rmse"
     ADJUSTED_R2 = "adjusted_r2"
+
+
+class ElectricityEndUsePrior(StrEnum):
+    """Optional building-level prior for electricity heating/cooling end uses."""
+
+    NONE = "none"
+    REQUIRE_HEATING_IF_NO_HEATING_FUEL = "require_heating_if_no_heating_fuel"
+    KNOWN_ALL_ELECTRIC = "known_all_electric"
 
 
 class BalancePointConfig(BaseModel):
@@ -286,6 +295,12 @@ class BuildingConfig(BaseModel):
             fuel without an explicit entry. When ``None``, a fuel-aware default
             from :func:`default_config_for_fuel` is used instead.
         per_fuel (dict[FuelType, FuelModelConfig]): Explicit per-fuel overrides.
+        electricity_end_use_prior (ElectricityEndUsePrior): Optional
+            building-level prior for electricity end uses. ``NONE`` preserves the
+            fuel-in-isolation defaults. ``REQUIRE_HEATING_IF_NO_HEATING_FUEL``
+            requires a heating term when no heating-only fuel is observed.
+            ``KNOWN_ALL_ELECTRIC`` requires heating and cooling terms. These are
+            structural constraints, not evidence of nonzero fitted slopes.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -298,21 +313,65 @@ class BuildingConfig(BaseModel):
         default_factory=dict,
         description="Explicit per-fuel configuration overrides.",
     )
+    electricity_end_use_prior: ElectricityEndUsePrior = Field(
+        default=ElectricityEndUsePrior.NONE,
+        description="Optional building-level electricity end-use prior.",
+    )
 
-    def for_fuel(self, fuel: FuelType) -> FuelModelConfig:
+    def for_fuel(
+        self, fuel: FuelType, present_fuels: Collection[FuelType] | None = None
+    ) -> FuelModelConfig:
         """Resolve the configuration to use for a given fuel.
 
         Resolution order is: an explicit ``per_fuel`` entry, then ``default`` if
         set, then the fuel-aware default from :func:`default_config_for_fuel`.
+        An enabled electricity prior then imposes its structural requirements,
+        including on explicit per-fuel overrides.
 
         Args:
             fuel (FuelType): The fuel whose configuration is requested.
+            present_fuels (Collection[FuelType] | None): Fuels observed for this
+                building. Used only by opt-in electricity end-use priors.
 
         Returns:
             FuelModelConfig: The configuration to use for the fuel.
         """
         if fuel in self.per_fuel:
-            return self.per_fuel[fuel]
-        if self.default is not None:
-            return self.default
-        return default_config_for_fuel(fuel)
+            config = self.per_fuel[fuel]
+        elif self.default is not None:
+            config = self.default
+        else:
+            config = default_config_for_fuel(fuel)
+        return self._with_electricity_prior(fuel, config, present_fuels)
+
+    def _with_electricity_prior(
+        self,
+        fuel: FuelType,
+        config: FuelModelConfig,
+        present_fuels: Collection[FuelType] | None,
+    ) -> FuelModelConfig:
+        """Apply the optional building-level electricity prior."""
+        if (
+            fuel != FuelType.ELECTRICITY
+            or self.electricity_end_use_prior == ElectricityEndUsePrior.NONE
+        ):
+            return config
+
+        updates: dict[str, object] = {}
+        if self.electricity_end_use_prior == ElectricityEndUsePrior.KNOWN_ALL_ELECTRIC:
+            updates = {
+                "allow_heating": True,
+                "allow_cooling": True,
+                "min_heating_breakpoints": max(1, config.min_heating_breakpoints),
+                "max_heating_breakpoints": max(1, config.max_heating_breakpoints),
+                "min_cooling_breakpoints": max(1, config.min_cooling_breakpoints),
+                "max_cooling_breakpoints": max(1, config.max_cooling_breakpoints),
+            }
+        elif present_fuels is not None and not (_HEATING_ONLY_FUELS & set(present_fuels)):
+            updates = {
+                "allow_heating": True,
+                "min_heating_breakpoints": max(1, config.min_heating_breakpoints),
+                "max_heating_breakpoints": max(1, config.max_heating_breakpoints),
+            }
+
+        return config.model_copy(update=updates) if updates else config

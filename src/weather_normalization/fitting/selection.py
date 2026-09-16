@@ -30,10 +30,13 @@ from weather_normalization.models.config import (
 )
 from weather_normalization.models.energy import EnergyUnit, FuelType, TemperatureUnit
 from weather_normalization.models.fitted import (
+    FitCandidateDiagnostic,
     FittedFuelModel,
     GoodnessOfFit,
     Segment,
     SegmentKind,
+    WeatherIdentifiabilityDiagnostic,
+    WeatherIdentifiabilityStatus,
 )
 from weather_normalization.weather.degree_days import (
     FloatArray,
@@ -46,6 +49,13 @@ from weather_normalization.weather.degree_days import (
 _MIN_VARIANCE = 1e-12
 #: Minimum number of observations required to fit any model.
 _MIN_OBSERVATIONS = 2
+_MIN_DIAGNOSTIC_OBSERVATIONS = 8
+#: Minimum range of average daily degree days, expressed in Fahrenheit.
+_MIN_WEATHER_RANGE_F = 1.0
+_DETECTABILITY_Z = 2.0
+_LOW_CONFIDENCE_SCORE_GAP = 10.0
+_LOW_CONFIDENCE_SWING_PCT = 10.0
+_CLOSE_MODEL_SWING_PCT = 5.0
 
 
 @dataclass(frozen=True)
@@ -61,6 +71,7 @@ class ScoredFit:
     fit: ChangePointFit
     gof: GoodnessOfFit
     score: float
+    identifiability: WeatherIdentifiabilityDiagnostic | None = None
 
 
 def _direction_counts(
@@ -323,6 +334,245 @@ def _score(
     return _cv_rmse(interval_temps, target, fit.spec, config)
 
 
+def _form_label(fit: ChangePointFit) -> str:
+    """Return a compact description of a candidate form."""
+    n_heating = len(fit.heating_breakpoints)
+    n_cooling = len(fit.cooling_breakpoints)
+    if n_heating == 0 and n_cooling == 0:
+        return "baseload-only"
+    parts: list[str] = []
+    if n_heating:
+        parts.append(f"{n_heating} heating")
+    if n_cooling:
+        parts.append(f"{n_cooling} cooling")
+    label = ", ".join(parts)
+    if fit.spec.is_shared_pair:
+        label = f"{label} (shared)"
+    return label
+
+
+def _is_weather_fit(fit: ChangePointFit) -> bool:
+    """Return whether a candidate includes any weather-response segment."""
+    return bool(fit.heating_breakpoints or fit.cooling_breakpoints)
+
+
+def _candidate_diagnostic(candidate: ScoredFit, *, selected: ScoredFit) -> FitCandidateDiagnostic:
+    """Build a serializable diagnostic row for one candidate."""
+    fit = candidate.fit
+    return FitCandidateDiagnostic(
+        form=_form_label(fit),
+        n_heating=len(fit.heating_breakpoints),
+        n_cooling=len(fit.cooling_breakpoints),
+        shared=fit.spec.is_shared_pair,
+        n_parameters=fit.n_free_parameters,
+        score=candidate.score,
+        rss=fit.rss,
+        r2=candidate.gof.r2,
+        cvrmse=candidate.gof.cvrmse,
+        selected=candidate is selected,
+    )
+
+
+def _penalty_term(
+    n: int,
+    k: int,
+    criterion: SelectionCriterion,
+) -> float | None:
+    """Return the non-likelihood penalty for IC-style selection criteria."""
+    if criterion == SelectionCriterion.AICC:
+        if n - k - 1 <= 0:
+            return None
+        return 2 * k + (2 * k * (k + 1)) / (n - k - 1)
+    if criterion == SelectionCriterion.BIC:
+        return k * math.log(n)
+    return None
+
+
+def _required_rss_reduction_pct(
+    *,
+    baseline: ScoredFit | None,
+    weather: ScoredFit | None,
+    n: int,
+    criterion: SelectionCriterion,
+) -> float | None:
+    """Estimate RSS reduction needed for a weather form to beat baseload."""
+    if baseline is None or weather is None or baseline.fit.rss <= 0.0:
+        return None
+    penalty = _penalty_term(n, weather.fit.n_free_parameters, criterion)
+    if penalty is None:
+        return None
+    required_rss = n * math.exp((baseline.score - penalty) / n)
+    reduction = 100.0 * (1.0 - required_rss / baseline.fit.rss)
+    return max(0.0, min(100.0, reduction))
+
+
+def _achieved_rss_reduction_pct(
+    baseline: ScoredFit | None, weather: ScoredFit | None
+) -> float | None:
+    """Return RSS reduction of the best weather candidate versus baseload."""
+    if baseline is None or weather is None or baseline.fit.rss <= 0.0:
+        return None
+    reduction = 100.0 * (1.0 - weather.fit.rss / baseline.fit.rss)
+    return max(0.0, min(100.0, reduction))
+
+
+def _detectable_slopes(
+    *,
+    interval_temps: IntervalTemperatures,
+    target: FloatArray,
+    baseline: ScoredFit | None,
+    weather: ScoredFit | None,
+    config: FuelModelConfig,
+    temperature_unit: TemperatureUnit,
+) -> tuple[float | None, float | None, float | None, bool]:
+    """Approximate detectable slope and swing for a weather candidate.
+
+    This is a deliberately simple two-sigma screening calculation. It treats the
+    best weather candidate's degree-day columns as fixed and asks how large a
+    slope would need to be to stand out against the baseload residual scale.
+    Columns are considered individually; covariance and breakpoint uncertainty
+    are not included, so this is not a calibrated confidence interval.
+    """
+    if weather is None:
+        return None, None, None, False
+
+    noise_source = baseline if baseline is not None else weather
+    sigma = noise_source.gof.rmse
+    mean = float(target.mean())
+    design = build_design_matrix(
+        interval_temps,
+        weather.fit.heating_breakpoints,
+        weather.fit.cooling_breakpoints,
+        method=config.degree_day_method,
+    )
+    weather_matrix = design[:, 1:]
+    if weather_matrix.size == 0:
+        return None, None, None, False
+
+    heating_count = len(weather.fit.heating_breakpoints)
+    minimum_range = _MIN_WEATHER_RANGE_F * (
+        5.0 / 9.0 if temperature_unit == TemperatureUnit.CELSIUS else 1.0
+    )
+    values: list[tuple[str, float, float]] = []
+    for index in range(weather_matrix.shape[1]):
+        column = weather_matrix[:, index]
+        weather_range = float(column.max() - column.min())
+        centered_norm = float(np.linalg.norm(column - column.mean()))
+        if weather_range < minimum_range or centered_norm <= 0.0:
+            continue
+        detectable_slope = _DETECTABILITY_Z * sigma / centered_norm
+        detectable_swing = (
+            100.0 * detectable_slope * weather_range / mean if mean > 0.0 else math.inf
+        )
+        kind = "heating" if index < heating_count else "cooling"
+        values.append((kind, detectable_slope, detectable_swing))
+
+    if not values:
+        return None, None, None, False
+
+    heating_slopes = [slope for kind, slope, _ in values if kind == "heating"]
+    cooling_slopes = [slope for kind, slope, _ in values if kind == "cooling"]
+    swings = [swing for _, _, swing in values]
+    return (
+        min(heating_slopes) if heating_slopes else None,
+        min(cooling_slopes) if cooling_slopes else None,
+        max(swings),
+        True,
+    )
+
+
+def _identifiability_status(
+    *,
+    selected: ScoredFit,
+    weather: ScoredFit | None,
+    n: int,
+    has_weather_range: bool,
+    min_detectable_weather_swing_pct: float | None,
+    config: FuelModelConfig,
+) -> WeatherIdentifiabilityStatus:
+    """Classify the flat-vs-weather ambiguity for the selected fit."""
+    if _is_weather_fit(selected.fit):
+        if config.min_heating_breakpoints > 0 or config.min_cooling_breakpoints > 0:
+            return WeatherIdentifiabilityStatus.WEATHER_REQUIRED
+        return WeatherIdentifiabilityStatus.WEATHER_SELECTED
+    if n < _MIN_DIAGNOSTIC_OBSERVATIONS:
+        return WeatherIdentifiabilityStatus.INSUFFICIENT_OBSERVATIONS
+    if weather is None or not has_weather_range or min_detectable_weather_swing_pct is None:
+        return WeatherIdentifiabilityStatus.INSUFFICIENT_WEATHER_RANGE
+
+    delta_score = weather.score - selected.score
+    low_power = min_detectable_weather_swing_pct > _LOW_CONFIDENCE_SWING_PCT
+    close_weather_model = (
+        config.selection_criterion in (SelectionCriterion.AICC, SelectionCriterion.BIC)
+        and delta_score <= _LOW_CONFIDENCE_SCORE_GAP
+        and min_detectable_weather_swing_pct > _CLOSE_MODEL_SWING_PCT
+    )
+    if low_power or close_weather_model:
+        return WeatherIdentifiabilityStatus.LOW_CONFIDENCE_FLAT
+    return WeatherIdentifiabilityStatus.FLAT_IDENTIFIABLE
+
+
+def _identifiability_diagnostic(
+    *,
+    candidates: list[ScoredFit],
+    selected: ScoredFit,
+    interval_temps: IntervalTemperatures,
+    target: FloatArray,
+    config: FuelModelConfig,
+    temperature_unit: TemperatureUnit,
+) -> WeatherIdentifiabilityDiagnostic:
+    """Build selection diagnostics without changing the selected fit."""
+    n = int(target.size)
+    best_baseload = min(
+        (candidate for candidate in candidates if not _is_weather_fit(candidate.fit)),
+        key=lambda candidate: candidate.score,
+        default=None,
+    )
+    best_weather = min(
+        (candidate for candidate in candidates if _is_weather_fit(candidate.fit)),
+        key=lambda candidate: candidate.score,
+        default=None,
+    )
+    heating_slope, cooling_slope, weather_swing_pct, has_weather_range = _detectable_slopes(
+        interval_temps=interval_temps,
+        target=target,
+        baseline=best_baseload,
+        weather=best_weather,
+        config=config,
+        temperature_unit=temperature_unit,
+    )
+    status = _identifiability_status(
+        selected=selected,
+        weather=best_weather,
+        n=n,
+        has_weather_range=has_weather_range,
+        min_detectable_weather_swing_pct=weather_swing_pct,
+        config=config,
+    )
+    sorted_candidates = sorted(candidates, key=lambda candidate: candidate.score)
+    return WeatherIdentifiabilityDiagnostic(
+        status=status,
+        selected_form=_form_label(selected.fit),
+        selected_score=selected.score,
+        best_weather_form=_form_label(best_weather.fit) if best_weather is not None else None,
+        best_weather_score=best_weather.score if best_weather is not None else None,
+        delta_score=best_weather.score - selected.score if best_weather is not None else None,
+        achieved_rss_reduction_pct=_achieved_rss_reduction_pct(best_baseload, best_weather),
+        required_rss_reduction_pct=_required_rss_reduction_pct(
+            baseline=best_baseload,
+            weather=best_weather,
+            n=n,
+            criterion=config.selection_criterion,
+        ),
+        min_detectable_heating_slope=heating_slope,
+        min_detectable_cooling_slope=cooling_slope,
+        min_detectable_weather_swing_pct=weather_swing_pct,
+        candidates=[
+            _candidate_diagnostic(candidate, selected=selected) for candidate in sorted_candidates
+        ],
+    )
+
+
 def _segments_from_fit(fit: ChangePointFit) -> list[Segment]:
     """Build the heating-then-cooling segment list from a fit.
 
@@ -347,6 +597,8 @@ def select_fit(
     interval_temps: IntervalTemperatures,
     target: FloatArray,
     config: FuelModelConfig,
+    *,
+    temperature_unit: TemperatureUnit = TemperatureUnit.FAHRENHEIT,
 ) -> ScoredFit:
     """Fit every candidate structure and return the best-scoring one.
 
@@ -354,18 +606,23 @@ def select_fit(
         interval_temps (IntervalTemperatures): Pre-computed temperatures.
         target (FloatArray): Daily energy observations.
         config (FuelModelConfig): The fuel configuration.
+        temperature_unit (TemperatureUnit): Unit of the supplied temperatures
+            and balance points; used to scale the diagnostic range threshold.
 
     Returns:
         ScoredFit: The selected fit with its score and goodness of fit.
 
     Raises:
         InsufficientDataError: If there are too few observations to fit.
+        ConfigurationError: If no candidate satisfying required weather terms
+            can be scored with the supplied observations and criterion.
     """
     n = int(target.size)
     if n < _MIN_OBSERVATIONS:
         raise InsufficientDataError(n, _MIN_OBSERVATIONS)
 
     best: ScoredFit | None = None
+    candidates: list[ScoredFit] = []
     for spec in _enumerate_specs(config):
         try:
             fit = _fit_spec(interval_temps, target, spec, config)
@@ -375,10 +632,19 @@ def select_fit(
         score = _score(fit, gof, interval_temps, target, config)
         if math.isinf(score):
             continue
+        candidate = ScoredFit(fit=fit, gof=gof, score=score)
+        candidates.append(candidate)
         if best is None or score < best.score:
-            best = ScoredFit(fit=fit, gof=gof, score=score)
+            best = candidate
 
     if best is None:
+        if config.min_heating_breakpoints > 0 or config.min_cooling_breakpoints > 0:
+            msg = (
+                "No model satisfying the required heating/cooling terms can be "
+                f"scored with {n} observations using {config.selection_criterion.value}. "
+                "Provide more observations or relax the model requirements."
+            )
+            raise ConfigurationError(msg)
         fallback = fit_fixed(
             interval_temps,
             target,
@@ -392,7 +658,22 @@ def select_fit(
             gof=_goodness_of_fit(fallback, target),
             score=0.0,
         )
-    return best
+        candidates = [best]
+
+    diagnostic = _identifiability_diagnostic(
+        candidates=candidates,
+        selected=best,
+        interval_temps=interval_temps,
+        target=target,
+        config=config,
+        temperature_unit=temperature_unit,
+    )
+    return ScoredFit(
+        fit=best.fit,
+        gof=best.gof,
+        score=best.score,
+        identifiability=diagnostic,
+    )
 
 
 def fit_fuel(
@@ -417,7 +698,7 @@ def fit_fuel(
     Returns:
         FittedFuelModel: The selected, serializable fitted model.
     """
-    selected = select_fit(interval_temps, target, config)
+    selected = select_fit(interval_temps, target, config, temperature_unit=temperature_unit)
     fit = selected.fit
 
     regimes = classify_regimes(
@@ -445,4 +726,5 @@ def fit_fuel(
         balance_point_mode=config.balance_point.mode,
         n_observations=int(target.size),
         n_parameters=fit.n_free_parameters,
+        identifiability=selected.identifiability,
     )

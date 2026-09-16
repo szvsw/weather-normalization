@@ -24,6 +24,8 @@ case where only **monthly** measured data is available.
   cooling-only, electricity is both).
 - Returns a **noise model** (homoscedastic or heteroscedastic by active regime)
   so predictions can carry uncertainty bands.
+- Returns an **identifiability diagnostic** so flat monthly profiles can be
+  flagged when weather sensitivity may be hidden by noise or sparse data.
 - Fetches hourly weather via the [meteostat](https://dev.meteostat.net) API and
   caches it to disk; everything is also usable fully offline through a pluggable
   weather provider.
@@ -125,6 +127,7 @@ from weather_normalization import (
     BalancePointMode,
     BuildingConfig,
     DegreeDayMethod,
+    ElectricityEndUsePrior,
     FuelModelConfig,
     NoiseMode,
     SelectionCriterion,
@@ -155,6 +158,38 @@ Useful knobs:
   model complexity per direction.
 - `noise`: `NONE`, `HOMOSCEDASTIC`, or `HETEROSCEDASTIC` (per active regime).
 - `selection_criterion`: `AICC`, `BIC`, `ADJUSTED_R2`, or `CV_RMSE`.
+- `BuildingConfig.electricity_end_use_prior`: default `NONE` preserves
+  fuel-in-isolation model selection; `REQUIRE_HEATING_IF_NO_HEATING_FUEL`
+  requires an electric heating term when no heating-only fuel is observed;
+  `KNOWN_ALL_ELECTRIC` requires electric heating and cooling terms. These are
+  hard structural requirements, applied after per-fuel configuration, and do
+  not require nonzero fitted slopes. If no eligible model can be scored (for
+  example, too few observations for AICc), fitting raises `ConfigurationError`
+  instead of silently dropping required terms.
+
+For monthly all-electric or electricity-only buildings with flat usage, the
+selected model can be statistically ambiguous. Inspect
+`fitted.identifiability.status` before interpreting a baseload-only electric fit:
+
+- `low_confidence_flat`: the heuristic screen flags possible hidden weather response.
+- `flat_identifiable`: the screen did not flag ambiguity among the eligible forms;
+  this is not proof of absent weather sensitivity.
+- `weather_selected`: selection favored a form containing weather terms; this
+  does not establish that its slopes are nonzero or statistically significant.
+- `weather_required`: configuration required weather terms, so the selected form
+  cannot be used as evidence against a baseload-only alternative.
+- `insufficient_observations` / `insufficient_weather_range`: the flat-profile
+  screen could not be evaluated with adequate observations or weather variation.
+
+The diagnostic is a heuristic, not a calibrated confidence statement. Its
+two-sigma detectable-slope calculation treats fitted breakpoints as fixed and
+examines weather columns individually, ignoring covariance and breakpoint
+uncertainty. It uses a minimum degree-day range equivalent to 1°F, flags a
+detectable seasonal swing above 10% of mean usage, and requires at least eight
+observations to assess flat profiles. For AICc and BIC only, a score gap of at
+most 10 also flags ambiguity when the detectable swing exceeds 5%. Adjusted R²
+and CV(RMSE) use the 10% swing rule without the score-gap rule. These thresholds
+are screening choices, not confidence levels. Diagnostics do not alter predictions.
 
 ## Prediction and uncertainty
 

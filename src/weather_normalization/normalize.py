@@ -52,7 +52,7 @@ def fit_building(
     fitted = {}
     fuel_items = list(data.fuels.items())
     for fuel_index, (fuel, series) in enumerate(fuel_items, start=1):
-        fuel_config = resolved_config.for_fuel(fuel)
+        fuel_config = resolved_config.for_fuel(fuel, data.fuels.keys())
         intervals = series.ordered()
         if verbose:
             date_span = f"{intervals[0].start} .. {intervals[-1].end}"

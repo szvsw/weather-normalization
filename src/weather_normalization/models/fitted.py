@@ -69,6 +69,97 @@ class GoodnessOfFit(BaseModel):
     n_parameters: int = Field(..., description="Number of free parameters.")
 
 
+class WeatherIdentifiabilityStatus(StrEnum):
+    """Interpretation of how clearly weather response was identified."""
+
+    WEATHER_SELECTED = "weather_selected"
+    WEATHER_REQUIRED = "weather_required"
+    FLAT_IDENTIFIABLE = "flat_identifiable"
+    LOW_CONFIDENCE_FLAT = "low_confidence_flat"
+    INSUFFICIENT_WEATHER_RANGE = "insufficient_weather_range"
+    INSUFFICIENT_OBSERVATIONS = "insufficient_observations"
+
+
+class FitCandidateDiagnostic(BaseModel):
+    """Selection details for one fitted candidate model form.
+
+    Attributes:
+        form (str): Human-readable model form.
+        n_heating (int): Number of heating segments.
+        n_cooling (int): Number of cooling segments.
+        shared (bool): Whether a one-heating/one-cooling form shares a breakpoint.
+        n_parameters (int): Number of free parameters used for selection.
+        score (float): Selection score; lower is better.
+        rss (float): Residual sum of squares.
+        r2 (float): Candidate coefficient of determination.
+        cvrmse (float): Candidate CV(RMSE), in percent.
+        selected (bool): Whether this candidate was selected.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    form: str = Field(..., description="Human-readable model form.")
+    n_heating: int = Field(..., description="Number of heating segments.")
+    n_cooling: int = Field(..., description="Number of cooling segments.")
+    shared: bool = Field(..., description="Whether heating/cooling share a breakpoint.")
+    n_parameters: int = Field(..., description="Number of free parameters.")
+    score: float = Field(..., description="Selection score; lower is better.")
+    rss: float = Field(..., description="Residual sum of squares.")
+    r2: float = Field(..., description="Coefficient of determination.")
+    cvrmse: float = Field(..., description="CV(RMSE), in percent.")
+    selected: bool = Field(default=False, description="Whether this candidate was selected.")
+
+
+class WeatherIdentifiabilityDiagnostic(BaseModel):
+    """Diagnostic metadata for ambiguous flat-vs-weather model selection.
+
+    The diagnostic is descriptive. It does not change the selected model or the
+    predictions. Its flat-vs-weather screen is heuristic, not a calibrated
+    confidence statement. Detectable slopes treat fitted breakpoints as fixed
+    and examine weather columns individually, ignoring their covariance.
+    ``weather_selected`` describes selection of a model form, not significance
+    of its slopes; ``weather_required`` marks forms required by configuration.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: WeatherIdentifiabilityStatus = Field(
+        ..., description="Interpretation of the selected model's weather identifiability."
+    )
+    selected_form: str = Field(..., description="Human-readable selected model form.")
+    selected_score: float = Field(..., description="Selection score of the winning candidate.")
+    best_weather_form: str | None = Field(
+        default=None, description="Best candidate containing heating or cooling segments."
+    )
+    best_weather_score: float | None = Field(
+        default=None, description="Selection score of the best weather-driven candidate."
+    )
+    delta_score: float | None = Field(
+        default=None, description="Best weather score minus selected score."
+    )
+    achieved_rss_reduction_pct: float | None = Field(
+        default=None,
+        description="RSS reduction of the best weather candidate versus baseload-only.",
+    )
+    required_rss_reduction_pct: float | None = Field(
+        default=None,
+        description="RSS reduction required for the best weather candidate to beat baseload.",
+    )
+    min_detectable_heating_slope: float | None = Field(
+        default=None, description="Approximate two-sigma detectable heating slope."
+    )
+    min_detectable_cooling_slope: float | None = Field(
+        default=None, description="Approximate two-sigma detectable cooling slope."
+    )
+    min_detectable_weather_swing_pct: float | None = Field(
+        default=None,
+        description="Approximate minimum detectable seasonal weather swing as percent of mean.",
+    )
+    candidates: list[FitCandidateDiagnostic] = Field(
+        default_factory=list, description="Candidate model scores considered during selection."
+    )
+
+
 class NoiseModel(BaseModel):
     """The residual noise model attached to a fit.
 
@@ -197,6 +288,8 @@ class FittedFuelModel(BaseModel):
             or fitted.
         n_observations (int): Number of intervals used to fit.
         n_parameters (int): Number of free parameters.
+        identifiability (WeatherIdentifiabilityDiagnostic | None): Optional
+            model-selection diagnostic describing flat-vs-weather ambiguity.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -219,6 +312,9 @@ class FittedFuelModel(BaseModel):
     )
     n_observations: int = Field(..., description="Number of intervals used to fit.")
     n_parameters: int = Field(..., description="Number of free parameters.")
+    identifiability: WeatherIdentifiabilityDiagnostic | None = Field(
+        default=None, description="Weather-response identifiability diagnostic."
+    )
 
     @property
     def heating_breakpoints(self) -> list[float]:

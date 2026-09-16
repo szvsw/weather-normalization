@@ -12,11 +12,13 @@ from weather_normalization import (
     BalancePointMode,
     BuildingConfig,
     BuildingEnergyData,
+    ElectricityEndUsePrior,
     EnergyUnit,
     FuelModelConfig,
     FuelSeries,
     FuelType,
     TemperatureUnit,
+    WeatherIdentifiabilityStatus,
     fit_building,
 )
 from weather_normalization.models.config import DegreeDayMethod
@@ -113,6 +115,70 @@ def test_baseload_only_when_no_weather_dependence() -> None:
     assert fitted.segments == []
     assert fitted.baseload == pytest.approx(0.9, abs=1e-6)
     assert fitted.n_parameters == 1
+    assert fitted.identifiability is not None
+    assert fitted.identifiability.status == WeatherIdentifiabilityStatus.FLAT_IDENTIFIABLE
+
+
+def test_ambiguous_all_electric_flat_profile_is_flagged_low_confidence() -> None:
+    provider = in_memory_provider(
+        seasonal_weather(
+            date(_YEAR, 1, 1),
+            date(_YEAR + 1, 1, 1),
+            mean_c=15.56,
+            seasonal_amplitude_c=9.0,
+        )
+    )
+    intervals = month_intervals(_YEAR)
+    temps = interval_temps(provider, intervals)
+    noise = np.random.default_rng(3).normal(0.0, 0.03, temps.n)
+    daily = (
+        0.50
+        + 0.010 * degree_days(temps, 55.0, heating=True, method=DegreeDayMethod.HOURLY)
+        + 0.010 * degree_days(temps, 65.0, heating=False, method=DegreeDayMethod.HOURLY)
+        + noise
+    )
+
+    model = fit_building(_dataset(provider, FuelType.ELECTRICITY, daily), provider=provider)
+    fitted = model.fuels[FuelType.ELECTRICITY]
+
+    assert fitted.segments == []
+    assert fitted.identifiability is not None
+    diagnostic = fitted.identifiability
+    assert diagnostic.status == WeatherIdentifiabilityStatus.LOW_CONFIDENCE_FLAT
+    assert diagnostic.selected_form == "baseload-only"
+    assert diagnostic.best_weather_form is not None
+    assert diagnostic.delta_score is not None
+    assert diagnostic.delta_score > 0
+    assert diagnostic.min_detectable_weather_swing_pct is not None
+    assert diagnostic.min_detectable_weather_swing_pct > 10.0
+    assert any(candidate.selected for candidate in diagnostic.candidates)
+
+
+def test_strong_weather_model_reports_weather_selected() -> None:
+    provider = in_memory_provider(
+        seasonal_weather(
+            date(_YEAR, 1, 1),
+            date(_YEAR + 1, 1, 1),
+            mean_c=15.56,
+            seasonal_amplitude_c=9.0,
+        )
+    )
+    intervals = month_intervals(_YEAR)
+    temps = interval_temps(provider, intervals)
+    noise = np.random.default_rng(3).normal(0.0, 0.03, temps.n)
+    daily = (
+        0.50
+        + 0.040 * degree_days(temps, 55.0, heating=True, method=DegreeDayMethod.HOURLY)
+        + 0.040 * degree_days(temps, 65.0, heating=False, method=DegreeDayMethod.HOURLY)
+        + noise
+    )
+
+    model = fit_building(_dataset(provider, FuelType.ELECTRICITY, daily), provider=provider)
+    fitted = model.fuels[FuelType.ELECTRICITY]
+
+    assert fitted.segments
+    assert fitted.identifiability is not None
+    assert fitted.identifiability.status == WeatherIdentifiabilityStatus.WEATHER_SELECTED
 
 
 def test_fixed_balance_point_is_used_verbatim() -> None:
@@ -134,3 +200,32 @@ def test_fixed_balance_point_is_used_verbatim() -> None:
     assert fitted.heating_breakpoints == [65.0]
     assert fitted.baseload == pytest.approx(base, abs=1e-6)
     assert fitted.heating_slopes[0] == pytest.approx(slope, abs=1e-6)
+
+
+def test_known_all_electric_prior_requires_heating_and_cooling() -> None:
+    provider = in_memory_provider(
+        seasonal_weather(
+            date(_YEAR, 1, 1),
+            date(_YEAR + 1, 1, 1),
+            mean_c=15.56,
+            seasonal_amplitude_c=9.0,
+        )
+    )
+    intervals = month_intervals(_YEAR)
+    temps = interval_temps(provider, intervals)
+    noise = np.random.default_rng(3).normal(0.0, 0.03, temps.n)
+    daily = (
+        0.50
+        + 0.010 * degree_days(temps, 55.0, heating=True, method=DegreeDayMethod.HOURLY)
+        + 0.010 * degree_days(temps, 65.0, heating=False, method=DegreeDayMethod.HOURLY)
+        + noise
+    )
+    config = BuildingConfig(electricity_end_use_prior=ElectricityEndUsePrior.KNOWN_ALL_ELECTRIC)
+
+    model = fit_building(_dataset(provider, FuelType.ELECTRICITY, daily), config, provider=provider)
+    fitted = model.fuels[FuelType.ELECTRICITY]
+
+    assert len(fitted.heating_breakpoints) == 1
+    assert len(fitted.cooling_breakpoints) == 1
+    assert fitted.identifiability is not None
+    assert fitted.identifiability.status == WeatherIdentifiabilityStatus.WEATHER_REQUIRED
