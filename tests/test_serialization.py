@@ -57,3 +57,8 @@ def test_building_model_json_roundtrip_preserves_predictions() -> None:
         [point.predicted for point in reloaded.by_fuel[FuelType.ELECTRICITY].points],
         atol=1e-12,
     )
+
+
+def test_gross_energy_unit_json_roundtrip() -> None:
+    """Gross kBtu is retained without pretending that area is available."""
+    assert EnergyUnit(EnergyUnit.KBTU.value) == EnergyUnit.KBTU

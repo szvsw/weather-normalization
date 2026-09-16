@@ -30,9 +30,10 @@ case where only **monthly** measured data is available.
 
 ### The model
 
-Everything is computed in **area-day-normalized** space: for an interval with
-`d` days, energy is modelled per day (`value / d`) against the average daily
-degree days over the interval. A continuous piecewise-linear temperature
+Everything is computed in **energy-per-day** space: for an interval with `d`
+days, energy is modelled per day (`value / d`) against the average daily degree
+days over the interval. Energy may be supplied as gross building energy or
+already normalized by floor area. A continuous piecewise-linear temperature
 response is then a baseload plus a sum of degree-day (hinge) terms:
 
 ```text
