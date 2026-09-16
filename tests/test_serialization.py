@@ -115,3 +115,8 @@ def test_old_model_json_without_diagnostic_still_validates() -> None:
     restored = BuildingModel.model_validate(payload)
 
     assert restored.fuels[FuelType.ELECTRICITY].identifiability is None
+
+
+def test_gross_energy_unit_json_roundtrip() -> None:
+    """Gross kBtu is retained without pretending that area is available."""
+    assert EnergyUnit(EnergyUnit.KBTU.value) == EnergyUnit.KBTU

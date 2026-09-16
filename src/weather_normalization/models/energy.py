@@ -29,12 +29,14 @@ class FuelType(StrEnum):
 
 
 class EnergyUnit(StrEnum):
-    """Area-normalized energy units (energy per unit floor area).
+    """Energy units accepted by the response model.
 
-    Energy is always provided already normalized by floor area; the library only
-    ever divides further by the number of days in an interval.
+    Values may be gross building energy or energy normalized by floor area. The
+    fitting equations only divide interval energy by interval duration, so both
+    representations share the same model implementation.
     """
 
+    KBTU = "kBtu"
     KBTU_PER_SQFT = "kBtu/sqft"
     KWH_PER_M2 = "kWh/m2"
     WH_PER_M2 = "Wh/m2"
@@ -88,14 +90,14 @@ class MeterInterval(DateInterval):
     Attributes:
         start (date): Inclusive start date of the reading.
         end (date): Exclusive end date of the reading.
-        value (float): Area-normalized energy consumed during the interval,
-            expressed in the dataset's :class:`EnergyUnit` (e.g. ``kBtu/sqft``).
+        value (float): Energy consumed during the interval, expressed in the
+            dataset's :class:`EnergyUnit` (e.g. ``kBtu`` or ``kBtu/sqft``).
     """
 
     value: float = Field(
         ...,
         ge=0.0,
-        description="Area-normalized energy for the interval (e.g. kBtu/sqft).",
+        description="Energy for the interval (e.g. kBtu or kBtu/sqft).",
     )
 
     @property
@@ -162,7 +164,7 @@ class BuildingEnergyData(BaseModel):
         location (GeoLocation): Where the building is, used to fetch weather.
         fuels (dict[FuelType, FuelSeries]): Metered readings keyed by fuel. At
             least one fuel must be present.
-        energy_unit (EnergyUnit): Area-normalized unit shared by every reading.
+        energy_unit (EnergyUnit): Energy unit shared by every reading.
         temperature_unit (TemperatureUnit): Unit for balance points and degree
             days. Defaults to Fahrenheit to match common US conventions.
     """
@@ -177,7 +179,7 @@ class BuildingEnergyData(BaseModel):
     )
     energy_unit: EnergyUnit = Field(
         ...,
-        description="Area-normalized energy unit shared by all readings.",
+        description="Energy unit shared by all readings.",
     )
     temperature_unit: TemperatureUnit = Field(
         default=TemperatureUnit.FAHRENHEIT,
