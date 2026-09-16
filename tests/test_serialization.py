@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 
 import numpy as np
+import pytest
 
 from weather_normalization import (
     BuildingEnergyData,
@@ -28,9 +29,13 @@ from weather_normalization.synthetic import (
 from weather_normalization.weather.degree_days import degree_days
 
 _YEAR = 2021
+_ENERGY_CASES = [(EnergyUnit.KBTU_PER_SQFT, 1.0), (EnergyUnit.KBTU, 10_000.0)]
 
 
-def test_building_model_json_roundtrip_preserves_predictions() -> None:
+@pytest.mark.parametrize(("energy_unit", "scale"), _ENERGY_CASES)
+def test_building_model_json_roundtrip_preserves_predictions(
+    energy_unit: EnergyUnit, scale: float
+) -> None:
     provider = in_memory_provider(seasonal_weather(date(_YEAR, 1, 1), date(_YEAR + 1, 1, 1)))
     intervals = month_intervals(_YEAR)
     temps = interval_temps(provider, intervals)
@@ -41,8 +46,10 @@ def test_building_model_json_roundtrip_preserves_predictions() -> None:
     )
     data = BuildingEnergyData(
         location=LOCATION,
-        fuels={FuelType.ELECTRICITY: FuelSeries(intervals=meter_intervals(intervals, daily))},
-        energy_unit=EnergyUnit.KBTU_PER_SQFT,
+        fuels={
+            FuelType.ELECTRICITY: FuelSeries(intervals=meter_intervals(intervals, daily * scale))
+        },
+        energy_unit=energy_unit,
         temperature_unit=TemperatureUnit.FAHRENHEIT,
     )
 
@@ -50,9 +57,20 @@ def test_building_model_json_roundtrip_preserves_predictions() -> None:
     restored = BuildingModel.model_validate_json(model.model_dump_json())
 
     assert restored.model_dump() == model.model_dump()
+    assert restored.energy_unit == energy_unit
+    electric = restored.fuels[FuelType.ELECTRICITY]
+    assert electric.energy_unit == energy_unit
+    assert electric.baseload == pytest.approx(0.6 * scale, rel=1e-3)
+    assert electric.identifiability is not None
 
     original = model.predict(intervals, provider=provider)
     reloaded = restored.predict(intervals, provider=provider)
+    assert reloaded.by_fuel[FuelType.ELECTRICITY].energy_unit == energy_unit
+    np.testing.assert_allclose(
+        [point.predicted for point in reloaded.by_fuel[FuelType.ELECTRICITY].points],
+        [reading.value for reading in data.fuels[FuelType.ELECTRICITY].intervals],
+        rtol=1e-3,
+    )
     np.testing.assert_allclose(
         [point.predicted for point in original.by_fuel[FuelType.ELECTRICITY].points],
         [point.predicted for point in reloaded.by_fuel[FuelType.ELECTRICITY].points],
@@ -60,7 +78,8 @@ def test_building_model_json_roundtrip_preserves_predictions() -> None:
     )
 
 
-def test_identifiability_diagnostic_json_roundtrip() -> None:
+@pytest.mark.parametrize(("energy_unit", "scale"), _ENERGY_CASES)
+def test_identifiability_diagnostic_json_roundtrip(energy_unit: EnergyUnit, scale: float) -> None:
     provider = in_memory_provider(
         seasonal_weather(
             date(_YEAR, 1, 1),
@@ -80,8 +99,10 @@ def test_identifiability_diagnostic_json_roundtrip() -> None:
     )
     data = BuildingEnergyData(
         location=LOCATION,
-        fuels={FuelType.ELECTRICITY: FuelSeries(intervals=meter_intervals(intervals, daily))},
-        energy_unit=EnergyUnit.KBTU_PER_SQFT,
+        fuels={
+            FuelType.ELECTRICITY: FuelSeries(intervals=meter_intervals(intervals, daily * scale))
+        },
+        energy_unit=energy_unit,
         temperature_unit=TemperatureUnit.FAHRENHEIT,
     )
 
@@ -92,9 +113,13 @@ def test_identifiability_diagnostic_json_roundtrip() -> None:
     assert diagnostic is not None
     assert diagnostic.status == WeatherIdentifiabilityStatus.LOW_CONFIDENCE_FLAT
     assert diagnostic.candidates
+    assert diagnostic == model.fuels[FuelType.ELECTRICITY].identifiability
 
 
-def test_old_model_json_without_diagnostic_still_validates() -> None:
+@pytest.mark.parametrize(("energy_unit", "scale"), _ENERGY_CASES)
+def test_old_model_json_without_diagnostic_still_validates(
+    energy_unit: EnergyUnit, scale: float
+) -> None:
     provider = in_memory_provider(seasonal_weather(date(_YEAR, 1, 1), date(_YEAR + 1, 1, 1)))
     intervals = month_intervals(_YEAR)
     temps = interval_temps(provider, intervals)
@@ -105,8 +130,10 @@ def test_old_model_json_without_diagnostic_still_validates() -> None:
     )
     data = BuildingEnergyData(
         location=LOCATION,
-        fuels={FuelType.ELECTRICITY: FuelSeries(intervals=meter_intervals(intervals, daily))},
-        energy_unit=EnergyUnit.KBTU_PER_SQFT,
+        fuels={
+            FuelType.ELECTRICITY: FuelSeries(intervals=meter_intervals(intervals, daily * scale))
+        },
+        energy_unit=energy_unit,
         temperature_unit=TemperatureUnit.FAHRENHEIT,
     )
     payload = fit_building(data, provider=provider).model_dump(mode="json")
@@ -115,8 +142,5 @@ def test_old_model_json_without_diagnostic_still_validates() -> None:
     restored = BuildingModel.model_validate(payload)
 
     assert restored.fuels[FuelType.ELECTRICITY].identifiability is None
-
-
-def test_gross_energy_unit_json_roundtrip() -> None:
-    """Gross kBtu is retained without pretending that area is available."""
-    assert EnergyUnit(EnergyUnit.KBTU.value) == EnergyUnit.KBTU
+    assert restored.energy_unit == energy_unit
+    assert restored.fuels[FuelType.ELECTRICITY].energy_unit == energy_unit

@@ -12,6 +12,8 @@ case where only **monthly** measured data is available.
 
 - Learns the thermal response of a building as **baseload + heating/cooling
   slopes** against heating and cooling degree days (HDD/CDD).
+- Accepts gross building energy (`EnergyUnit.KBTU`) or energy already normalized
+  by floor area (for example, `EnergyUnit.KBTU_PER_SQFT`).
 - Supports **fixed** balance points (e.g. 65 F) or **free** balance points
   fitted by the model, with independent heating and cooling balance points.
 - Generalises to **piecewise** responses (configurable breakpoints per fuel)
@@ -46,6 +48,14 @@ energy_per_day = baseload
 
 This single form subsumes the classic ASHRAE Guideline 14 / CalTRACK families
 (baseload-only, 3PH, 3PC, 4P, 5P) and extends to more pieces when configured.
+
+For gross energy, set `energy_unit=EnergyUnit.KBTU` on `BuildingEnergyData` and
+supply each `MeterInterval.value` as the total building kBtu for that interval.
+No floor area is needed: fitted baseload is in kBtu/day, slopes are in
+kBtu/day per unit of average daily degree days, and interval predictions are in
+kBtu. The library preserves the supplied energy basis; it does not convert
+between units or divide by floor area automatically. Serialized models retain
+the unit along with their fit diagnostics.
 
 ## Installation
 

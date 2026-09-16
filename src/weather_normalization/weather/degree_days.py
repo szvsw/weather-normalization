@@ -1,8 +1,9 @@
 """Degree-day and design-matrix construction from hourly weather.
 
-Everything here works in *area-day-normalized* space. For an interval with
-``d`` days, energy is modelled per day (``value / d``) and degree days are the
-average daily degree days over the interval. With hourly integration this is
+Everything here works in *energy-per-day* space, using either gross energy or
+energy per unit floor area. For an interval with ``d`` days, energy is modelled
+per day (``value / d``) and degree days are the average daily degree days over
+the interval. With hourly integration this is
 
     HDD(base) = mean over the interval's hours of max(base - T, 0)
     CDD(base) = mean over the interval's hours of max(T - base, 0)
@@ -141,7 +142,7 @@ def interval_days(intervals: Sequence[DateInterval]) -> FloatArray:
 
 
 def daily_energy(intervals: Sequence[MeterInterval]) -> FloatArray:
-    """Return area-day-normalized energy (``value / days``) for each reading.
+    """Return daily energy (``value / days``) in the supplied units for each reading.
 
     Args:
         intervals (Sequence[MeterInterval]): Metered readings.

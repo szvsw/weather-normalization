@@ -102,7 +102,7 @@ class MeterInterval(DateInterval):
 
     @property
     def daily_value(self) -> float:
-        """float: Area-day-normalized energy (``value`` divided by ``days``)."""
+        """float: Daily energy in the supplied units (``value`` divided by ``days``)."""
         return self.value / self.days
 
 

@@ -1,8 +1,8 @@
 """Weather normalization for monthly metered building energy data.
 
 This package fits interpretable change-point (degree-day) models that relate
-area-day-normalized energy to heating and cooling degree days, then uses them to
-predict ("normalize") energy under different weather. See :func:`fit_building`
+daily energy (gross or per unit floor area) to heating and cooling degree days,
+then uses them to predict ("normalize") energy under different weather. See :func:`fit_building`
 and :func:`normalize` for the high-level entry points.
 """
 
