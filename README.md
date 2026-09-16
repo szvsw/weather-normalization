@@ -12,7 +12,7 @@ case where only **monthly** measured data is available.
 
 - Learns the thermal response of a building as **baseload + heating/cooling
   slopes** against heating and cooling degree days (HDD/CDD).
-- Accepts gross building energy (`EnergyUnit.KBTU`) or energy already normalized
+- Accepts gross building energy (`EnergyUnit.KBTU` or `EnergyUnit.KWH`) or energy already normalized
   by floor area (for example, `EnergyUnit.KBTU_PER_SQFT`).
 - Supports **fixed** balance points (e.g. 65 F) or **free** balance points
   fitted by the model, with independent heating and cooling balance points.
@@ -25,7 +25,12 @@ case where only **monthly** measured data is available.
   with fuel-aware defaults (gas is heating-only, district cooling is
   cooling-only, electricity is both).
 - Returns a **noise model** (homoscedastic or heteroscedastic by active regime)
-  so predictions can carry uncertainty bands.
+  for fast residual-noise bands, plus an opt-in refitting bootstrap for separate
+  expected-consumption and predictive uncertainty, including annual totals.
+- Optionally compares **convex quadratic** heating/cooling responses with linear
+  forms. Linear models and unweighted fitting remain the defaults.
+- Reports input quality, weather completeness, training support, and extrapolation;
+  supports strict completeness checks and chronological held-out evaluation.
 - Returns an **identifiability diagnostic** so flat monthly profiles can be
   flagged when weather sensitivity may be hidden by noise or sparse data.
 - Fetches hourly weather via the [meteostat](https://dev.meteostat.net) API and
@@ -46,8 +51,11 @@ energy_per_day = baseload
                + sum_m  cooling_slope_m * CDD(cooling_balance_point_m)
 ```
 
-This single form subsumes the classic ASHRAE Guideline 14 / CalTRACK families
-(baseload-only, 3PH, 3PC, 4P, 5P) and extends to more pieces when configured.
+This form includes familiar change-point families (baseload-only, 3PH, 3PC, 4P,
+5P) and extends to more pieces when configured. The package does **not** claim
+CalTRACK compliance: aggregation, selection, and validation choices differ.
+See [methods and new options](docs/methods.md) and the
+[bounded validation results](docs/validation-results.md).
 
 For gross energy, set `energy_unit=EnergyUnit.KBTU` on `BuildingEnergyData` and
 supply each `MeterInterval.value` as the total building kBtu for that interval.
@@ -81,6 +89,7 @@ from weather_normalization import (
     TemperatureUnit,
     fit_building,
     normalize,
+    month_intervals,
 )
 
 data = BuildingEnergyData(
@@ -107,9 +116,7 @@ print("segments", fitted.segments)
 print("R^2", fitted.gof.r2, "CV(RMSE)%", fitted.gof.cvrmse)
 
 # Normalize: predict energy for a reference set of (typically monthly) intervals.
-reference_year = [
-    DateInterval(start=date(2020, m, 1), end=date(2020, m + 1, 1)) for m in range(1, 12)
-]
+reference_year = month_intervals(2020)  # All twelve months, including December.
 prediction = normalize(data, reference_year)
 print(prediction.totals())
 ```
@@ -118,7 +125,8 @@ print(prediction.totals())
 
 The whole pipeline runs without the network by passing any object implementing
 the `WeatherProvider` protocol. `InMemoryWeatherProvider` serves a canonical
-hourly frame (a timezone-naive `DatetimeIndex` plus a `temp_c` column):
+hourly frame (a `DatetimeIndex` plus a `temp_c` column). Aware timestamps identify
+instants; naive custom timestamps are treated as caller-supplied local time:
 
 ```python
 from weather_normalization import InMemoryWeatherProvider, build_weather_frame, fit_building
@@ -157,6 +165,31 @@ config = BuildingConfig(
 )
 model = fit_building(data, config)
 ```
+
+`FuelModelConfig.degree_day_method` is the single aggregation setting. Use
+`DegreeDayMethod.DAILY_MEAN` to apply the stress function to daily mean
+temperatures; `HOURLY` applies it to every hourly sample before averaging and
+remains the default. The fitted model saves this choice for prediction and plots.
+Omitted search bounds automatically resolve to 50–75°F with 1°F spacing, or
+10–23.889°C with 0.556°C spacing. Explicit bounds use the dataset's unit.
+
+```python
+from weather_normalization import FitWeighting, ResponseForm
+
+config = BuildingConfig(
+    default=FuelModelConfig(degree_day_method=DegreeDayMethod.DAILY_MEAN),
+    per_fuel={FuelType.ELECTRICITY: FuelModelConfig(
+        degree_day_method=DegreeDayMethod.HOURLY,
+        cooling_response=ResponseForm.AUTO,
+        weighting=FitWeighting.DURATION,
+    )},
+)
+```
+
+Per-fuel entries are complete overrides, not patches of `default`. See the
+[methods guide](docs/methods.md) for quality screening, uncertainty, evaluation,
+and reporting-period comparison examples. `normalize()` retains its existing
+meaning: fit the baseline and predict modeled consumption under target weather.
 
 Useful knobs:
 

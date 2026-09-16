@@ -15,6 +15,7 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
+from weather_normalization.intervals import month_intervals as month_intervals
 from weather_normalization.models.energy import (
     DateInterval,
     MeterInterval,
@@ -93,20 +94,6 @@ def in_memory_provider(frame: pd.DataFrame) -> InMemoryWeatherProvider:
         InMemoryWeatherProvider: A provider serving the frame.
     """
     return InMemoryWeatherProvider(frame)
-
-
-def month_intervals(year: int) -> list[DateInterval]:
-    """Build twelve monthly half-open date intervals for a calendar year.
-
-    Args:
-        year (int): The calendar year.
-
-    Returns:
-        list[DateInterval]: Twelve consecutive monthly intervals.
-    """
-    starts = [date(year, month, 1) for month in range(1, 13)]
-    starts.append(date(year + 1, 1, 1))
-    return [DateInterval(start=starts[i], end=starts[i + 1]) for i in range(12)]
 
 
 def interval_temps(

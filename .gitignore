@@ -13,3 +13,7 @@ wheels/
 experiments/**/cache/
 experiments/_eda_cache/
 experiments/
+
+# Opt-in benchmark downloads and generated verification artifacts
+artifacts/benchmark/
+artifacts/verification/

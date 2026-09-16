@@ -12,11 +12,17 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 from weather_normalization.fitting.selection import fit_fuel
-from weather_normalization.models.config import BuildingConfig
+from weather_normalization.models.config import BalancePointMode, BuildingConfig
 from weather_normalization.models.energy import BuildingEnergyData, DateInterval
-from weather_normalization.models.fitted import BuildingModel, BuildingPrediction
+from weather_normalization.models.fitted import BuildingModel, BuildingPrediction, FittedFuelModel
+from weather_normalization.models.quality import QualityReport
+from weather_normalization.quality import apply_quality_policy, input_report
 from weather_normalization.weather.degree_days import (
+    FloatArray,
+    IntervalTemperatures,
     daily_energy,
     resolve_interval_temperatures,
 )
@@ -68,6 +74,8 @@ def fit_building(
             provider=weather_provider,
             location=data.location,
         )
+        report = input_report(intervals, interval_temps, resolved_config.data_quality)
+        apply_quality_policy(report, resolved_config.data_quality)
         target = daily_energy(intervals)
         if verbose:
             print("      selecting / fitting change-point model…", flush=True)
@@ -79,6 +87,12 @@ def fit_building(
             energy_unit=data.energy_unit,
             temperature_unit=data.temperature_unit,
         )
+        fitted_fuel.quality = report
+        fitted_fuel.quality_config = resolved_config.data_quality
+        input_issue_count = len(report.issues)
+        _fit_diagnostics(fitted_fuel, interval_temps, target, report)
+        advisory = QualityReport(issues=report.issues[input_issue_count:])
+        apply_quality_policy(advisory, resolved_config.data_quality)
         fitted[fuel] = fitted_fuel
         if verbose:
             gof = fitted_fuel.gof
@@ -142,3 +156,43 @@ def normalize(
         prediction_intervals=prediction_intervals,
         coverage=coverage,
     )
+
+
+def _fit_diagnostics(
+    fitted_fuel: FittedFuelModel,
+    interval_temps: IntervalTemperatures,
+    target: FloatArray,
+    report: QualityReport,
+) -> None:
+    """Attach advisory fit diagnostics without altering predictions."""
+    fitted_values = fitted_fuel.design_matrix(interval_temps) @ fitted_fuel._coefficients()
+    residuals = target - fitted_values
+    if len(residuals) > 3 and np.std(residuals) > 1e-10:
+        if np.std(residuals[:-1]) > 0 and np.std(residuals[1:]) > 0:
+            correlation = float(np.corrcoef(residuals[:-1], residuals[1:])[0, 1])
+            if abs(correlation) > 0.5:
+                report.add(
+                    "residual_autocorrelation",
+                    f"Lag-one residual correlation is {correlation:.2f}; inspect time patterns.",
+                )
+        trend = float(np.corrcoef(np.arange(len(residuals)), residuals)[0, 1])
+        if abs(trend) > 0.5:
+            report.add(
+                "residual_time_pattern",
+                f"Residual/time correlation is {trend:.2f}; operational changes are not inferred.",
+            )
+    if fitted_fuel.resolved_config is None:
+        return
+    bp = fitted_fuel.resolved_config.balance_point
+    if bp.mode == BalancePointMode.FREE and any(
+        np.isclose(value, bound)
+        for value in [*fitted_fuel.heating_breakpoints, *fitted_fuel.cooling_breakpoints]
+        for bound in [bp.lower, bp.upper]
+        if bound is not None
+    ):
+        report.add("boundary_fit", "A fitted balance point lies at a search boundary.")
+    if fitted_fuel.identifiability and fitted_fuel.identifiability.rejected_candidates:
+        report.add(
+            "candidate_support",
+            "Some candidate fits were rejected for inadequate stress support; see identifiability diagnostics.",
+        )

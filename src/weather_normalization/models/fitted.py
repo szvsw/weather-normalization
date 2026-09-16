@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import date
 from enum import StrEnum
+from itertools import pairwise
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -21,6 +22,8 @@ from scipy.stats import norm
 from weather_normalization.models.config import (
     BalancePointMode,
     DegreeDayMethod,
+    FitWeighting,
+    FuelModelConfig,
     NoiseMode,
 )
 from weather_normalization.models.energy import (
@@ -30,10 +33,12 @@ from weather_normalization.models.energy import (
     TemperatureUnit,
 )
 from weather_normalization.models.location import GeoLocation
+from weather_normalization.models.quality import DataQualityConfig, QualityReport, WeatherSupport
 
 if TYPE_CHECKING:
     import pandas as pd
 
+    from weather_normalization.weather.degree_days import IntervalTemperatures
     from weather_normalization.weather.provider import WeatherProvider
 
 _FloatArray = npt.NDArray[np.float64]
@@ -123,6 +128,7 @@ class WeatherIdentifiabilityDiagnostic(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    rejected_candidates: list[str] = Field(default_factory=list)
     status: WeatherIdentifiabilityStatus = Field(
         ..., description="Interpretation of the selected model's weather identifiability."
     )
@@ -221,6 +227,8 @@ class Segment(BaseModel):
     kind: SegmentKind = Field(..., description="Heating or cooling segment.")
     balance_point: float = Field(..., description="Balance point (changepoint).")
     slope: float = Field(..., description="Daily energy per degree day.")
+    quadratic_coefficient: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    quadratic: bool = False
 
 
 class PredictionPoint(BaseModel):
@@ -262,6 +270,8 @@ class FuelPrediction(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    quality: QualityReport = Field(default_factory=QualityReport)
+    uncertainty_method: str | None = None
     fuel: FuelType = Field(..., description="Fuel these predictions are for.")
     energy_unit: EnergyUnit = Field(..., description="Unit of predicted values.")
     points: list[PredictionPoint] = Field(..., description="Per-interval predictions.")
@@ -294,6 +304,16 @@ class FittedFuelModel(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    resolved_config: FuelModelConfig | None = None
+    quality_config: DataQualityConfig = Field(default_factory=DataQualityConfig)
+    quality: QualityReport = Field(default_factory=QualityReport)
+    weather_support: WeatherSupport | None = None
+    weighting: FitWeighting = FitWeighting.NONE
+    mean_training_days: float = 30.0
+    weighted_diagnostics: dict[str, float | None] = Field(default_factory=dict)
+    observed_total: float | None = None
+    fitted_total: float | None = None
+    total_error: float | None = None
     fuel: FuelType = Field(..., description="Fuel this model describes.")
     baseload: float = Field(..., description="Daily baseload energy.")
     segments: list[Segment] = Field(
@@ -343,7 +363,16 @@ class FittedFuelModel(BaseModel):
             _FloatArray: The linear coefficients in design-matrix order.
         """
         return np.array(
-            [self.baseload, *self.heating_slopes, *self.cooling_slopes],
+            [
+                self.baseload,
+                *self.heating_slopes,
+                *self.cooling_slopes,
+                *(
+                    segment.quadratic_coefficient
+                    for segment in self.segments
+                    if segment.quadratic or segment.quadratic_coefficient != 0
+                ),
+            ],
             dtype=np.float64,
         )
 
@@ -373,6 +402,51 @@ class FittedFuelModel(BaseModel):
             cooling_active = np.zeros(rows, dtype=bool)
         return heating_active, cooling_active
 
+    def design_matrix(self, temperatures: IntervalTemperatures) -> _FloatArray:
+        """Build saved linear and squared stress features in coefficient order."""
+        from weather_normalization.weather.degree_days import build_design_matrix
+
+        return build_design_matrix(
+            temperatures,
+            self.heating_breakpoints,
+            self.cooling_breakpoints,
+            method=self.degree_day_method,
+            quadratic_heating=any(
+                s.kind == SegmentKind.HEATING and (s.quadratic or s.quadratic_coefficient != 0)
+                for s in self.segments
+            ),
+            quadratic_cooling=any(
+                s.kind == SegmentKind.COOLING and (s.quadratic or s.quadratic_coefficient != 0)
+                for s in self.segments
+            ),
+        )
+
+    def prediction_quality(
+        self, temperatures: IntervalTemperatures, design: _FloatArray
+    ) -> QualityReport:
+        """Compare reference weather with the stored training support."""
+        from weather_normalization.quality import weather_report
+
+        report = weather_report(temperatures, self.quality_config)
+        support = self.weather_support
+        if support is not None:
+            values = np.concatenate(temperatures.hourly)
+            outside = (values < support.temperature_min - 1e-8) | (
+                values > support.temperature_max + 1e-8
+            )
+            report.outside_temperature_fraction = float(outside.mean())
+            features = design[:, 1:]
+            exceed = (features < np.array(support.feature_min) - 1e-8) | (
+                features > np.array(support.feature_max) + 1e-8
+            )
+            report.outside_feature_intervals = np.flatnonzero(exceed.any(axis=1)).tolist()
+            if outside.any() or report.outside_feature_intervals:
+                report.add(
+                    "extrapolation",
+                    "Reference weather extends beyond training support; predictions are not clipped.",
+                )
+        return report
+
     def _daily_and_regimes(
         self,
         intervals: Sequence[DateInterval],
@@ -380,56 +454,73 @@ class FittedFuelModel(BaseModel):
         location: GeoLocation | None,
         temperatures: pd.DataFrame | None,
         precomputed_degree_days: DegreeDayMatrix | None,
-    ) -> tuple[_FloatArray, list[str]]:
-        """Compute daily predictions and regime labels for the intervals.
-
-        Args:
-            intervals (Sequence[DateInterval]): Intervals to predict.
-            provider (WeatherProvider | None): Weather provider, if fetching.
-            location (GeoLocation | None): Location for the provider.
-            temperatures (pd.DataFrame | None): Explicit canonical weather frame.
-            precomputed_degree_days (DegreeDayMatrix | None): Degree days in
-                ``segments`` order; bypasses weather entirely when supplied.
-
-        Returns:
-            tuple[_FloatArray, list[str]]: Daily predicted energy and regimes.
-        """
+        precomputed_squared_degree_days: DegreeDayMatrix | None,
+    ) -> tuple[_FloatArray, list[str], QualityReport]:
+        """Resolve weather or supplied moments and return predictions and diagnostics."""
         from weather_normalization.weather.degree_days import (
-            build_design_matrix,
-            classify_regimes,
             regimes_from_activity,
             resolve_interval_temperatures,
         )
 
-        coefficients = self._coefficients()
         if precomputed_degree_days is not None:
             matrix = np.asarray(precomputed_degree_days, dtype=np.float64)
-            design = np.column_stack([np.ones(matrix.shape[0]), matrix])
-            predicted_daily = np.asarray(design @ coefficients, dtype=np.float64)
-            heating_active, cooling_active = self._activity_from_matrix(matrix)
-            return predicted_daily, regimes_from_activity(heating_active, cooling_active)
-
-        interval_temps = resolve_interval_temperatures(
-            intervals,
-            temperature_unit=self.temperature_unit,
-            provider=provider,
-            location=location,
-            temperatures=temperatures,
+            expected = (len(intervals), len(self.segments))
+            if matrix.shape != expected or not np.isfinite(matrix).all() or (matrix < 0).any():
+                msg = "Precomputed degree days must be finite, nonnegative, and shaped (intervals, segments)."
+                raise ValueError(msg)
+            quadratic_indices = [
+                i
+                for i, segment in enumerate(self.segments)
+                if segment.quadratic or segment.quadratic_coefficient != 0
+            ]
+            columns = [np.ones(len(intervals)), *matrix.T]
+            if quadratic_indices:
+                squared = np.asarray(precomputed_squared_degree_days, dtype=np.float64)
+                if (
+                    squared.shape != expected
+                    or not np.isfinite(squared).all()
+                    or (squared < matrix**2 - 1e-8).any()
+                ):
+                    msg = "Quadratic prediction requires valid mean squared stress, not the square of mean stress."
+                    raise ValueError(msg)
+                columns.extend(squared[:, i] for i in quadratic_indices)
+            design = np.column_stack(columns)
+            report = QualityReport()
+            report.add(
+                "precomputed_weather",
+                "Precomputed stress moments bypass hourly weather coverage checks.",
+            )
+            if self.weather_support is not None:
+                features = design[:, 1:]
+                outside = (features < np.array(self.weather_support.feature_min) - 1e-8) | (
+                    features > np.array(self.weather_support.feature_max) + 1e-8
+                )
+                report.outside_feature_intervals = np.flatnonzero(outside.any(axis=1)).tolist()
+                if report.outside_feature_intervals:
+                    report.add(
+                        "extrapolation",
+                        "Precomputed stress features extend beyond training support; predictions are not clipped.",
+                    )
+        else:
+            if precomputed_squared_degree_days is not None:
+                msg = "Squared stress requires the accompanying first stress moments."
+                raise ValueError(msg)
+            temps = resolve_interval_temperatures(
+                intervals,
+                temperature_unit=self.temperature_unit,
+                provider=provider,
+                location=location,
+                temperatures=temperatures,
+            )
+            design = self.design_matrix(temps)
+            matrix = design[:, 1 : 1 + len(self.segments)]
+            report = self.prediction_quality(temps, design)
+        heating, cooling = self._activity_from_matrix(matrix)
+        return (
+            np.asarray(design @ self._coefficients(), dtype=np.float64),
+            regimes_from_activity(heating, cooling),
+            report,
         )
-        design = build_design_matrix(
-            interval_temps,
-            self.heating_breakpoints,
-            self.cooling_breakpoints,
-            method=self.degree_day_method,
-        )
-        predicted_daily = np.asarray(design @ coefficients, dtype=np.float64)
-        regimes = classify_regimes(
-            interval_temps,
-            self.heating_breakpoints,
-            self.cooling_breakpoints,
-            method=self.degree_day_method,
-        )
-        return predicted_daily, regimes
 
     def predict(
         self,
@@ -439,6 +530,7 @@ class FittedFuelModel(BaseModel):
         location: GeoLocation | None = None,
         temperatures: pd.DataFrame | None = None,
         precomputed_degree_days: DegreeDayMatrix | None = None,
+        precomputed_squared_degree_days: DegreeDayMatrix | None = None,
         prediction_intervals: bool = False,
         coverage: float = 0.9,
     ) -> FuelPrediction:
@@ -455,16 +547,35 @@ class FittedFuelModel(BaseModel):
             temperatures (pd.DataFrame | None): Explicit canonical weather frame.
             precomputed_degree_days (DegreeDayMatrix | None): Day-normalized
                 degree days in ``segments`` order; bypasses weather lookups.
+            precomputed_squared_degree_days (DegreeDayMatrix | None): Mean squared stress in segment order.
             prediction_intervals (bool): Whether to attach noise-based bounds.
             coverage (float): Coverage of the prediction bounds in ``(0, 1)``.
 
         Returns:
             FuelPrediction: Per-interval predictions and their total.
         """
+        from weather_normalization.quality import apply_quality_policy
+
+        if not 0 < coverage < 1:
+            msg = "coverage must be strictly between zero and one."
+            raise ValueError(msg)
+        if not intervals:
+            msg = "At least one prediction interval is required."
+            raise ValueError(msg)
+        ordered = sorted(intervals, key=lambda interval: interval.start)
+        if any(b.start < a.end for a, b in pairwise(ordered)):
+            msg = "Prediction intervals must not overlap."
+            raise ValueError(msg)
         days = np.array([float(interval.days) for interval in intervals])
-        predicted_daily, regimes = self._daily_and_regimes(
-            intervals, provider, location, temperatures, precomputed_degree_days
+        predicted_daily, regimes, report = self._daily_and_regimes(
+            intervals,
+            provider,
+            location,
+            temperatures,
+            precomputed_degree_days,
+            precomputed_squared_degree_days,
         )
+        apply_quality_policy(report, self.quality_config)
         totals = predicted_daily * days
 
         z = float(norm.ppf((1.0 + coverage) / 2.0)) if prediction_intervals else 0.0
@@ -474,6 +585,8 @@ class FittedFuelModel(BaseModel):
             upper: float | None = None
             if prediction_intervals:
                 margin = z * self.noise.std_for(regimes[index])
+                if self.weighting == FitWeighting.DURATION:
+                    margin *= float(np.sqrt(self.mean_training_days / days[index]))
                 lower = max(0.0, float(predicted_daily[index]) - margin) * float(days[index])
                 upper = (float(predicted_daily[index]) + margin) * float(days[index])
             points.append(
@@ -490,6 +603,8 @@ class FittedFuelModel(BaseModel):
             )
 
         return FuelPrediction(
+            quality=report,
+            uncertainty_method="residual_noise" if prediction_intervals else None,
             fuel=self.fuel,
             energy_unit=self.energy_unit,
             points=points,

@@ -44,6 +44,8 @@ class ModelSpec:
     n_heating: int
     n_cooling: int
     shared: bool = False
+    quadratic_heating: bool = False
+    quadratic_cooling: bool = False
 
     @property
     def is_shared_pair(self) -> bool:
@@ -60,7 +62,7 @@ class ModelSpec:
     @property
     def n_coefficients(self) -> int:
         """int: Number of linear coefficients (baseload plus one per slope)."""
-        return 1 + self.n_heating + self.n_cooling
+        return 1 + self.n_heating + self.n_cooling + self.quadratic_heating + self.quadratic_cooling
 
     def map_theta(self, theta: Sequence[float]) -> tuple[list[float], list[float]]:
         """Map a breakpoint vector to heating and cooling breakpoint lists.
@@ -125,24 +127,54 @@ class ChangePointFit:
     residuals: FloatArray
     rss: float
     n_free_parameters: int
+    quadratic_heating: float = 0.0
+    quadratic_cooling: float = 0.0
+    weighted_rss: float = 0.0
+
+    def coefficients(self) -> FloatArray:
+        """Return coefficients in shared design-matrix order."""
+        values = [self.baseload, *self.heating_slopes, *self.cooling_slopes]
+        if self.spec.quadratic_heating:
+            values.append(self.quadratic_heating)
+        if self.spec.quadratic_cooling:
+            values.append(self.quadratic_cooling)
+        return np.asarray(values, dtype=np.float64)
 
 
-def solve_coefficients(design: FloatArray, target: FloatArray, *, nonnegative: bool) -> FloatArray:
+def solve_coefficients(
+    design: FloatArray,
+    target: FloatArray,
+    *,
+    nonnegative: bool,
+    weights: FloatArray | None = None,
+) -> FloatArray:
     """Solve the linear coefficients for a fixed design matrix.
 
     Args:
         design (FloatArray): The design matrix (intercept column first).
         target (FloatArray): Daily energy observations.
         nonnegative (bool): Constrain coefficients to be non-negative (NNLS).
+        weights (FloatArray | None): Interval precision weights.
 
     Returns:
         FloatArray: The fitted coefficient vector.
     """
+    root_weights = np.sqrt(weights) if weights is not None else np.ones(target.size)
+    weighted_design = design * root_weights[:, None]
+    scale = np.linalg.norm(weighted_design, axis=0)
+    if np.any(scale == 0):
+        msg = "Inadequate stress variation: zero design column."
+        raise ValueError(msg)
+    scaled = weighted_design / scale
+    if np.linalg.matrix_rank(scaled) < design.shape[1]:
+        msg = "Inadequate stress variation: rank-deficient design."
+        raise ValueError(msg)
+    response = target * root_weights
     if nonnegative:
-        coefficients, _ = nnls(design, target)
-        return np.asarray(coefficients, dtype=np.float64)
-    coefficients, _, _, _ = np.linalg.lstsq(design, target, rcond=None)
-    return np.asarray(coefficients, dtype=np.float64)
+        coefficients, _ = nnls(scaled, response)
+    else:
+        coefficients, _, _, _ = np.linalg.lstsq(scaled, response, rcond=None)
+    return np.asarray(coefficients / scale, dtype=np.float64)
 
 
 def fit_fixed(
@@ -155,6 +187,7 @@ def fit_fixed(
     nonnegative: bool,
     free_breakpoint_count: int = 0,
     spec: ModelSpec | None = None,
+    weights: FloatArray | None = None,
 ) -> ChangePointFit:
     """Fit a model whose breakpoint locations are already known.
 
@@ -165,6 +198,7 @@ def fit_fixed(
         cooling_breakpoints (Sequence[float]): Cooling balance points.
         method (DegreeDayMethod): Degree-day aggregation method.
         nonnegative (bool): Constrain baseload and slopes to be non-negative.
+        weights (FloatArray | None): Interval precision weights.
         free_breakpoint_count (int): Number of breakpoints that were free
             parameters (0 when the breakpoints were fixed by the user).
         spec (ModelSpec | None): Structural form; inferred when ``None``.
@@ -174,8 +208,16 @@ def fit_fixed(
     """
     heating = list(heating_breakpoints)
     cooling = list(cooling_breakpoints)
-    design = build_design_matrix(interval_temps, heating, cooling, method=method)
-    coefficients = solve_coefficients(design, target, nonnegative=nonnegative)
+    spec = spec or ModelSpec(len(heating), len(cooling))
+    design = build_design_matrix(
+        interval_temps,
+        heating,
+        cooling,
+        method=method,
+        quadratic_heating=spec.quadratic_heating,
+        quadratic_cooling=spec.quadratic_cooling,
+    )
+    coefficients = solve_coefficients(design, target, nonnegative=nonnegative, weights=weights)
 
     fitted_values = np.asarray(design @ coefficients, dtype=np.float64)
     residuals = np.asarray(target - fitted_values, dtype=np.float64)
@@ -189,10 +231,6 @@ def fit_fixed(
         float(value) for value in coefficients[1 + n_heating : 1 + n_heating + n_cooling]
     ]
 
-    if spec is None:
-        shared = n_heating == 1 and n_cooling == 1 and bool(np.isclose(heating[0], cooling[0]))
-        spec = ModelSpec(n_heating=n_heating, n_cooling=n_cooling, shared=shared)
-
     return ChangePointFit(
         spec=spec,
         heating_breakpoints=heating,
@@ -204,6 +242,11 @@ def fit_fixed(
         residuals=residuals,
         rss=rss,
         n_free_parameters=spec.n_coefficients + free_breakpoint_count,
+        quadratic_heating=float(coefficients[1 + n_heating + n_cooling])
+        if spec.quadratic_heating
+        else 0.0,
+        quadratic_cooling=float(coefficients[-1]) if spec.quadratic_cooling else 0.0,
+        weighted_rss=float((residuals**2 * (weights if weights is not None else 1)).sum()),
     )
 
 
@@ -245,6 +288,7 @@ def fit_free(
     method: DegreeDayMethod,
     nonnegative: bool,
     enforce_order: bool,
+    weights: FloatArray | None = None,
 ) -> ChangePointFit:
     """Fit a model by searching for its free breakpoint locations.
 
@@ -257,6 +301,7 @@ def fit_free(
         step (float): Resolution of the initial search grid.
         method (DegreeDayMethod): Degree-day aggregation method.
         nonnegative (bool): Constrain baseload and slopes to be non-negative.
+        weights (FloatArray | None): Interval precision weights.
         enforce_order (bool): Apply the heating <= cooling ordering constraint.
 
     Returns:
@@ -271,14 +316,32 @@ def fit_free(
         if not spec.is_valid(clipped, enforce_order=enforce_order):
             return _INFEASIBLE_PENALTY
         heating, cooling = spec.map_theta(clipped)
-        design = build_design_matrix(interval_temps, heating, cooling, method=method)
-        coefficients = solve_coefficients(design, target, nonnegative=nonnegative)
+        design = build_design_matrix(
+            interval_temps,
+            heating,
+            cooling,
+            method=method,
+            quadratic_heating=spec.quadratic_heating,
+            quadratic_cooling=spec.quadratic_cooling,
+        )
+        try:
+            coefficients = solve_coefficients(
+                design, target, nonnegative=nonnegative, weights=weights
+            )
+        except ValueError:
+            return _INFEASIBLE_PENALTY
         residuals = target - design @ coefficients
-        return float(residuals @ residuals)
+        return float((residuals**2 * (weights if weights is not None else 1)).sum())
 
     candidates = _candidate_thetas(spec, grid, enforce_order=enforce_order)
+    if not candidates:
+        msg = "No admissible balance-point grid candidates."
+        raise ValueError(msg)
     best_theta = min(candidates, key=objective)
     best_rss = objective(best_theta)
+    if best_rss >= _INFEASIBLE_PENALTY:
+        msg = "Inadequate stress variation for this candidate."
+        raise ValueError(msg)
 
     if len(best_theta) > 0:
         result = minimize(
@@ -303,4 +366,5 @@ def fit_free(
         nonnegative=nonnegative,
         free_breakpoint_count=spec.n_free_breakpoints,
         spec=spec,
+        weights=weights,
     )

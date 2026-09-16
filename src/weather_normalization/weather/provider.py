@@ -1,8 +1,9 @@
 """Weather data providers.
 
 A :class:`WeatherProvider` returns an hourly weather frame for a location and
-date range. The canonical frame is indexed by a timezone-naive ``DatetimeIndex``
-named ``time`` holding local wall-clock hours, with at least a ``temp_c`` column
+date range. The canonical frame is indexed by a ``DatetimeIndex`` named ``time``.
+Aware timestamps identify instants; naive custom timestamps denote local hours.
+The frame has at least a ``temp_c`` column
 (air temperature in degrees Celsius) and an optional ``rhum`` column (relative
 humidity in percent).
 
@@ -25,14 +26,14 @@ from typing import Protocol, cast, runtime_checkable
 
 import pandas as pd
 
-from weather_normalization.exceptions import NoWeatherStationsError
+from weather_normalization.exceptions import NoWeatherStationsError, WeatherDataError
 from weather_normalization.models.location import GeoLocation
 
 #: Canonical column name for air temperature in degrees Celsius.
 TEMP_C = "temp_c"
 #: Canonical column name for relative humidity in percent.
 RHUM = "rhum"
-#: Canonical name of the (timezone-naive, local) hourly index.
+#: Canonical name of the hourly index.
 TIME_INDEX = "time"
 
 
@@ -44,8 +45,8 @@ def build_weather_frame(
     """Build a canonical hourly weather frame.
 
     Args:
-        times (Sequence[pd.Timestamp] | pd.DatetimeIndex): Timezone-naive hourly
-            timestamps (local wall-clock time).
+        times (Sequence[pd.Timestamp] | pd.DatetimeIndex): Aware hourly instants
+            or naive local hourly timestamps.
         temp_c (Sequence[float]): Air temperature in degrees Celsius, aligned
             with ``times``.
         rhum (Sequence[float] | None): Optional relative humidity in percent.
@@ -90,8 +91,8 @@ def _slice(frame: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
     Returns:
         pd.DataFrame: The sliced frame.
     """
-    index = frame.index
-    mask = (index >= pd.Timestamp(start)) & (index < pd.Timestamp(end))
+    index = pd.DatetimeIndex(frame.index)
+    mask = (index >= pd.Timestamp(start, tz=index.tz)) & (index < pd.Timestamp(end, tz=index.tz))
     return frame.loc[mask]
 
 
@@ -103,7 +104,9 @@ def _merge_weather_frames(existing: pd.DataFrame, new: pd.DataFrame) -> pd.DataF
         return existing
     combined = pd.concat([existing, new])
     deduped = combined[~combined.index.duplicated(keep="last")]
-    return pd.DataFrame(deduped.sort_index())
+    result = pd.DataFrame(deduped.sort_index())
+    result.attrs = {**existing.attrs, **new.attrs}
+    return result
 
 
 def _covers(frame: pd.DataFrame, start: date, end: date) -> bool:
@@ -119,10 +122,11 @@ def _covers(frame: pd.DataFrame, start: date, end: date) -> bool:
     """
     if frame.empty:
         return False
-    last_needed = pd.Timestamp(end) - pd.Timedelta(hours=1)
+    zone = pd.DatetimeIndex(frame.index).tz
+    last_needed = pd.Timestamp(end, tz=zone) - pd.Timedelta(hours=1)
     first = cast("pd.Timestamp", frame.index.min())
     last = cast("pd.Timestamp", frame.index.max())
-    return bool(first <= pd.Timestamp(start) and last >= last_needed)
+    return bool(first <= pd.Timestamp(start, tz=zone) and last >= last_needed)
 
 
 class MeteostatProvider:
@@ -174,7 +178,7 @@ class MeteostatProvider:
     def _location_key(self, location: GeoLocation) -> str:
         return (
             f"{location.latitude:.5f},{location.longitude:.5f},"
-            f"{location.elevation_m},{','.join(self.parameters)}"
+            f"{location.elevation_m},{','.join(self.parameters)},v2,{location.timezone},{self.station_limit}"
         )
 
     def _session_frame(self, location: GeoLocation) -> pd.DataFrame | None:
@@ -233,10 +237,7 @@ class MeteostatProvider:
         Returns:
             Path: The Parquet file path (not guaranteed to exist).
         """
-        key = (
-            f"{location.latitude:.5f},{location.longitude:.5f},"
-            f"{location.elevation_m},{','.join(self.parameters)}"
-        )
+        key = self._location_key(location)
         digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
         return self.cache_dir / f"{digest}.parquet"
 
@@ -291,16 +292,29 @@ class MeteostatProvider:
         if stations is None or len(stations) == 0:
             raise NoWeatherStationsError(location.latitude, location.longitude)
 
-        # Use naive/local station timestamps; passing an IANA zone to ``hourly``
-        # currently yields empty temperature series from meteostat interpolation.
+        zone = location.timezone or self._station_timezone(stations)
+        if zone is None:
+            msg = "Cannot resolve local timezone; supply GeoLocation.timezone."
+            raise WeatherDataError(msg)
+        # Interpolate in UTC, then convert. Padding covers local date boundaries.
         parameters = [ms.Parameter(name) for name in self.parameters]
-        series = ms.hourly(stations, start, end, parameters=parameters)
+        series = ms.hourly(
+            stations, start - timedelta(days=1), end + timedelta(days=1), parameters=parameters
+        )
         frame = ms.interpolate(series, point).fetch(fill=True)
         self._last_fetch_at = time.monotonic()
         if frame is None or frame.empty:
             raise NoWeatherStationsError(location.latitude, location.longitude)
 
-        return self._to_canonical(frame)
+        result = self._to_canonical(frame)
+        result.index = pd.DatetimeIndex(result.index).tz_convert(zone)
+        result.attrs = {
+            "source": "Meteostat spatial interpolation",
+            "timezone": zone,
+            "stations": ",".join(str(value) for value in stations.index),
+            "fill": "fetch(fill=True); per-value origin unavailable",
+        }
+        return _slice(result, start, end)
 
     @staticmethod
     def _station_timezone(stations: pd.DataFrame) -> str | None:
@@ -319,18 +333,17 @@ class MeteostatProvider:
 
     @staticmethod
     def _to_canonical(frame: pd.DataFrame) -> pd.DataFrame:
-        """Convert a meteostat frame to the canonical schema in local time.
+        """Convert a meteostat frame to the canonical schema in UTC.
 
         Args:
             frame (pd.DataFrame): The frame returned by ``interpolate(...).fetch``.
 
         Returns:
-            pd.DataFrame: A frame indexed by naive local ``time`` with ``temp_c``
+            pd.DataFrame: A frame indexed by timezone-aware UTC ``time`` with ``temp_c``
             and optional ``rhum`` columns.
         """
         index = pd.DatetimeIndex(frame.index)
-        if index.tz is not None:
-            index = index.tz_localize(None)
+        index = index.tz_localize("UTC") if index.tz is None else index.tz_convert("UTC")
         out = pd.DataFrame(index=index)
         out.index.name = TIME_INDEX
         out[TEMP_C] = frame["temp"].to_numpy()
@@ -383,4 +396,6 @@ class InMemoryWeatherProvider:
         frame = self.by_location.get(location, self.default)
         if frame is None:
             raise NoWeatherStationsError(location.latitude, location.longitude)
+        if isinstance(frame.index, pd.DatetimeIndex) and frame.index.tz and location.timezone:
+            frame = frame.tz_convert(location.timezone)
         return _slice(frame, start, end)

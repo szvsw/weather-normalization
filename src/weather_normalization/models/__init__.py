@@ -6,9 +6,12 @@ from weather_normalization.models.config import (
     BuildingConfig,
     DegreeDayMethod,
     ElectricityEndUsePrior,
+    FitWeighting,
     FuelModelConfig,
     NoiseMode,
+    ResponseForm,
     SelectionCriterion,
+    ValidationStrategy,
     default_config_for_fuel,
 )
 from weather_normalization.models.energy import (
@@ -35,6 +38,12 @@ from weather_normalization.models.fitted import (
     WeatherIdentifiabilityStatus,
 )
 from weather_normalization.models.location import GeoLocation
+from weather_normalization.models.quality import (
+    DataQualityConfig,
+    QualityMode,
+    QualityReport,
+    WeatherSupport,
+)
 
 __all__ = [
     "BalancePointConfig",
@@ -43,11 +52,13 @@ __all__ = [
     "BuildingEnergyData",
     "BuildingModel",
     "BuildingPrediction",
+    "DataQualityConfig",
     "DateInterval",
     "DegreeDayMethod",
     "ElectricityEndUsePrior",
     "EnergyUnit",
     "FitCandidateDiagnostic",
+    "FitWeighting",
     "FittedFuelModel",
     "FuelModelConfig",
     "FuelPrediction",
@@ -59,11 +70,16 @@ __all__ = [
     "NoiseMode",
     "NoiseModel",
     "PredictionPoint",
+    "QualityMode",
+    "QualityReport",
+    "ResponseForm",
     "Segment",
     "SegmentKind",
     "SelectionCriterion",
     "TemperatureUnit",
+    "ValidationStrategy",
     "WeatherIdentifiabilityDiagnostic",
     "WeatherIdentifiabilityStatus",
+    "WeatherSupport",
     "default_config_for_fuel",
 ]

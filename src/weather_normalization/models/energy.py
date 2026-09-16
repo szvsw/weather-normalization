@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 from enum import StrEnum
+from itertools import pairwise
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -37,6 +38,7 @@ class EnergyUnit(StrEnum):
     """
 
     KBTU = "kBtu"
+    KWH = "kWh"
     KBTU_PER_SQFT = "kBtu/sqft"
     KWH_PER_M2 = "kWh/m2"
     WH_PER_M2 = "Wh/m2"
@@ -97,8 +99,10 @@ class MeterInterval(DateInterval):
     value: float = Field(
         ...,
         ge=0.0,
+        allow_inf_nan=False,
         description="Energy for the interval (e.g. kBtu or kBtu/sqft).",
     )
+    estimated: bool = False
 
     @property
     def daily_value(self) -> float:
@@ -155,6 +159,15 @@ class FuelSeries(BaseModel):
             list[MeterInterval]: Intervals in chronological order.
         """
         return sorted(self.intervals, key=lambda interval: interval.start)
+
+    @model_validator(mode="after")
+    def _check_overlap(self) -> FuelSeries:
+        """Reject duplicate or overlapping bills for a single fuel."""
+        ordered = self.ordered()
+        if any(b.start < a.end for a, b in pairwise(ordered)):
+            msg = "Meter intervals for a fuel must not overlap or duplicate one another."
+            raise ValueError(msg)
+        return self
 
 
 class BuildingEnergyData(BaseModel):
