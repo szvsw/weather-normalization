@@ -19,7 +19,31 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from weather_normalization.models.energy import FuelType
+from weather_normalization.models.energy import FuelType, TemperatureUnit
+from weather_normalization.models.quality import DataQualityConfig
+
+
+class ResponseForm(StrEnum):
+    """Weather-response candidates allowed in one direction."""
+
+    LINEAR = "linear"
+    QUADRATIC = "quadratic"
+    AUTO = "auto"
+
+
+class FitWeighting(StrEnum):
+    """Precision weighting of interval daily energy."""
+
+    NONE = "none"
+    DURATION = "duration"
+
+
+class ValidationStrategy(StrEnum):
+    """How chronological observations are partitioned for validation."""
+
+    INTERLEAVED = "interleaved"
+    BLOCKED = "blocked"
+    LEAVE_ONE_YEAR_OUT = "leave_one_year_out"
 
 
 class DegreeDayMethod(StrEnum):
@@ -65,7 +89,7 @@ class BalancePointConfig(BaseModel):
     """Policy for the heating and cooling balance points (changepoints).
 
     Numeric values are interpreted in the dataset's temperature unit. The
-    defaults assume Fahrenheit; pass explicit bounds when working in Celsius.
+    omitted bounds resolve to 50-75°F and a 1°F grid, or their Celsius equivalents.
 
     Attributes:
         mode (BalancePointMode): ``FIXED`` to use the provided ``heating`` and
@@ -94,16 +118,16 @@ class BalancePointConfig(BaseModel):
         default=None,
         description="Fixed cooling balance point in the dataset temperature unit.",
     )
-    lower: float = Field(
-        default=50.0,
+    lower: float | None = Field(
+        default=None,
         description="Lower bound of the free balance-point search grid.",
     )
-    upper: float = Field(
-        default=75.0,
+    upper: float | None = Field(
+        default=None,
         description="Upper bound of the free balance-point search grid.",
     )
-    step: float = Field(
-        default=1.0,
+    step: float | None = Field(
+        default=None,
         gt=0.0,
         description="Resolution of the initial balance-point search grid.",
     )
@@ -122,10 +146,20 @@ class BalancePointConfig(BaseModel):
         Raises:
             ValueError: If ``lower`` is not strictly below ``upper``.
         """
-        if self.lower >= self.upper:
+        if self.lower is not None and self.upper is not None and self.lower >= self.upper:
             msg = f"lower ({self.lower}) must be below upper ({self.upper})."
             raise ValueError(msg)
         return self
+
+    def resolved(self, unit: TemperatureUnit) -> BalancePointConfig:
+        """Resolve omitted values to the physical 50-75°F, 1°F grid."""
+        celsius = unit == TemperatureUnit.CELSIUS
+        defaults = (10.0, 215.0 / 9.0, 5.0 / 9.0) if celsius else (50.0, 75.0, 1.0)
+        values = self.model_dump()
+        for name, default in zip(("lower", "upper", "step"), defaults, strict=True):
+            if values[name] is None:
+                values[name] = default
+        return BalancePointConfig.model_validate(values)
 
 
 class FuelModelConfig(BaseModel):
@@ -149,6 +183,10 @@ class FuelModelConfig(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid")
+    heating_response: ResponseForm = ResponseForm.LINEAR
+    cooling_response: ResponseForm = ResponseForm.LINEAR
+    weighting: FitWeighting = FitWeighting.NONE
+    cv_strategy: ValidationStrategy = ValidationStrategy.INTERLEAVED
 
     balance_point: BalancePointConfig = Field(
         default_factory=BalancePointConfig,
@@ -219,6 +257,18 @@ class FuelModelConfig(BaseModel):
             ValueError: If a minimum exceeds its maximum, or a positive minimum
                 is requested for a disallowed direction.
         """
+        for form, low, high in (
+            (self.heating_response, self.min_heating_breakpoints, self.max_heating_breakpoints),
+            (self.cooling_response, self.min_cooling_breakpoints, self.max_cooling_breakpoints),
+        ):
+            if form != ResponseForm.LINEAR and not self.nonnegative:
+                msg = "Quadratic candidates require nonnegative fitting."
+                raise ValueError(msg)
+            if (form == ResponseForm.QUADRATIC and high > 1) or (
+                form == ResponseForm.AUTO and low > 1
+            ):
+                msg = "Quadratic responses require at most one breakpoint per direction."
+                raise ValueError(msg)
         if self.min_heating_breakpoints > self.max_heating_breakpoints:
             msg = "min_heating_breakpoints cannot exceed max_heating_breakpoints."
             raise ValueError(msg)
@@ -304,6 +354,7 @@ class BuildingConfig(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid")
+    data_quality: DataQualityConfig = Field(default_factory=DataQualityConfig)
 
     default: FuelModelConfig | None = Field(
         default=None,

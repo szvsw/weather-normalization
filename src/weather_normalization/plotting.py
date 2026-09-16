@@ -30,7 +30,6 @@ from weather_normalization.models.fitted import (
 from weather_normalization.weather.degree_days import (
     FloatArray,
     IntervalTemperatures,
-    build_design_matrix,
     daily_energy,
     resolve_interval_temperatures,
 )
@@ -93,7 +92,7 @@ def _fit_annotation(fitted: FittedFuelModel, *, coverage: float | None) -> str:
         f"NMBE = {gof.nmbe:.1f}%",
     ]
     if coverage is not None:
-        lines.append(f"{coverage * 100:.0f}% prediction band")
+        lines.append(f"{coverage * 100:.0f}% residual-noise band")
     return "\n".join(lines)
 
 
@@ -186,9 +185,11 @@ def model_curve(fitted: FittedFuelModel, temperatures: FloatArray) -> FloatArray
     result = np.full(temperatures.shape, float(fitted.baseload), dtype=np.float64)
     for segment in fitted.segments:
         if segment.kind == SegmentKind.HEATING:
-            result += segment.slope * np.maximum(segment.balance_point - temperatures, 0.0)
+            stress = np.maximum(segment.balance_point - temperatures, 0.0)
+            result += segment.slope * stress + segment.quadratic_coefficient * stress**2
         else:
-            result += segment.slope * np.maximum(temperatures - segment.balance_point, 0.0)
+            stress = np.maximum(temperatures - segment.balance_point, 0.0)
+            result += segment.slope * stress + segment.quadratic_coefficient * stress**2
     return result
 
 
@@ -207,9 +208,23 @@ def describe_form(fitted: FittedFuelModel) -> str:
         return "baseload-only"
     parts: list[str] = []
     if n_heating:
-        parts.append(f"{n_heating} heating")
+        parts.append(
+            f"{n_heating} heating"
+            + (
+                " quadratic"
+                if any(s.quadratic for s in fitted.segments if s.kind == SegmentKind.HEATING)
+                else ""
+            )
+        )
     if n_cooling:
-        parts.append(f"{n_cooling} cooling")
+        parts.append(
+            f"{n_cooling} cooling"
+            + (
+                " quadratic"
+                if any(s.quadratic for s in fitted.segments if s.kind == SegmentKind.COOLING)
+                else ""
+            )
+        )
     return ", ".join(parts)
 
 
@@ -259,6 +274,7 @@ def plot_fuel_fit(
     *,
     ax: Axes | None = None,
     y_floor: float | None = 0.0,
+    predicted_daily: FloatArray | None = None,
 ) -> Axes:
     """Scatter observed daily energy against temperature and overlay the model.
 
@@ -268,6 +284,8 @@ def plot_fuel_fit(
         daily_energy_values (FloatArray): Observed daily energy per interval.
         ax (Axes | None): Axes to draw on; a new figure is created when ``None``.
         y_floor (float | None): Lower bound for the y-axis; ``None`` autoscales.
+        predicted_daily (FloatArray | None): Actual interval predictions, whose
+            moments generally differ from a constant-temperature response.
 
     Returns:
         Axes: The axes the plot was drawn on.
@@ -294,12 +312,30 @@ def plot_fuel_fit(
     high = float(np.max(mean_temperatures))
     grid = np.linspace(low, high, 200)
     curve = model_curve(fitted, grid)
-    ax.plot(grid, curve, color=_MODEL_COLOR, linewidth=2.0, label="Modeled", zorder=2)
-    ax.set_xlabel(f"Mean temperature ({fitted.temperature_unit.value})")
-    ax.set_ylabel(f"Daily energy ({fitted.energy_unit.value})")
+    ax.plot(
+        grid,
+        curve,
+        color=_MODEL_COLOR,
+        linewidth=2.0,
+        label="Constant-temperature response",
+        zorder=2,
+    )
+    if predicted_daily is not None:
+        ax.scatter(
+            mean_temperatures,
+            predicted_daily,
+            marker="x",
+            color=_MODEL_COLOR,
+            label="Modeled bills",
+            zorder=4,
+        )
+    ax.set_xlabel(
+        f"Temperature ({_temperature_degree_symbol(fitted.temperature_unit)}; points: bill means)"
+    )
+    ax.set_ylabel(f"Daily energy ({fitted.energy_unit.value}/day)")
     ax.set_title(f"{fitted.fuel.value}: {describe_form(fitted)}")
     _finish_energy_ylim(ax, daily_energy_values, curve, y_floor=y_floor)
-    ax.legend()
+    ax.legend(fontsize=9)
     return ax
 
 
@@ -324,12 +360,7 @@ def _design_matrix_and_predictions(
     intervals: Sequence[MeterInterval],
 ) -> tuple[FloatArray, FloatArray, FloatArray]:
     """Build the design matrix and in-sample daily predictions."""
-    design = build_design_matrix(
-        interval_temps,
-        fitted.heating_breakpoints,
-        fitted.cooling_breakpoints,
-        method=fitted.degree_day_method,
-    )
+    design = fitted.design_matrix(interval_temps)
     predicted = np.asarray(design @ fitted._coefficients(), dtype=np.float64)
     observed = daily_energy(intervals)
     return design, observed, predicted
@@ -414,7 +445,7 @@ def _plot_segment_degree_day_panel(
         zorder=4,
     )
     curve_values: FloatArray | None = None
-    if draw_structural_curve:
+    if draw_structural_curve and not segment.quadratic:
         grid = np.linspace(0.0, float(np.max(degree_days_col)), 200)
         curve = np.asarray(fitted.baseload + segment.slope * grid, dtype=np.float64)
         ax.plot(grid, curve, color=_MODEL_COLOR, linewidth=2.0, zorder=2)
@@ -657,7 +688,7 @@ def plot_fuel_timeseries(
             upper,
             color=_UNCERTAINTY_COLOR,
             alpha=0.18,
-            label=f"{prediction.coverage * 100:.0f}% band"
+            label=f"{prediction.coverage * 100:.0f}% residual-noise band"
             if prediction.coverage is not None
             else "Uncertainty",
             zorder=1,
@@ -771,6 +802,7 @@ def plot_fuel_combined(
         daily_energy(intervals),
         ax=axes[1],
         y_floor=y_floor,
+        predicted_daily=np.array([point.predicted_daily for point in prediction.points]),
     )
     axes[1].set_title(f"Temperature response — {describe_form(fitted)}")
     _annotate_fit(axes[1], fitted, coverage=prediction.coverage)
@@ -847,6 +879,7 @@ def plot_building_combined(
             daily_energy(intervals),
             ax=axes[row, 1],
             y_floor=y_floor,
+            predicted_daily=np.array([point.predicted_daily for point in prediction.points]),
         )
         axes[row, 1].set_title(f"Temperature response — {describe_form(fitted)}")
         _annotate_fit(axes[row, 1], fitted, coverage=prediction.coverage)
@@ -913,11 +946,10 @@ def plot_fuel_diagnostic_combined(
             if show_fit_stats:
                 _annotate_fit(axes[1], fitted, coverage=prediction.coverage)
         else:
-            figure = plt.figure(figsize=(13, 4.8))
-            grid = figure.add_gridspec(1, 2, width_ratios=[1.35, 1], wspace=0.28)
+            figure = plt.figure(figsize=(8 + 4 * n_segments, 5), layout="constrained")
+            grid = figure.add_gridspec(1, 1 + n_segments, width_ratios=[1.6, *([1] * n_segments)])
             ax_ts = figure.add_subplot(grid[0])
-            dd_grid = grid[1].subgridspec(1, n_segments, wspace=0.35)
-            dd_axes = [figure.add_subplot(dd_grid[0, col]) for col in range(n_segments)]
+            dd_axes = [figure.add_subplot(grid[1 + col]) for col in range(n_segments)]
             plot_fuel_timeseries(
                 fitted,
                 intervals,
@@ -933,14 +965,14 @@ def plot_fuel_diagnostic_combined(
                 prediction,
                 axes=dd_axes,
                 y_floor=y_floor,
-                show_fit_stats=show_fit_stats,
+                show_fit_stats=False,
             )
     figure.suptitle(
         f"{fitted.fuel.value}: time series and degree-day fit — {describe_form(fitted)}",
-        y=1.02,
         fontsize=13,
     )
-    figure.tight_layout()
+    if not figure.get_constrained_layout():
+        figure.tight_layout()
     return figure
 
 
@@ -981,8 +1013,9 @@ def plot_building_diagnostic_combined(
         weather_provider = MeteostatProvider()
 
     fuels = list(model.fuels.items())
-    figure = plt.figure(figsize=(13, 4.8 * len(fuels)))
-    outer = figure.add_gridspec(len(fuels), 2, width_ratios=[1.35, 1], hspace=0.45, wspace=0.28)
+    max_segments = max(max(1, len(fitted.segments)) for _, fitted in fuels)
+    figure = plt.figure(figsize=(8 + 4 * max_segments, 5 * len(fuels)), layout="constrained")
+    outer = figure.add_gridspec(len(fuels), 1)
 
     for row, (fuel, fitted) in enumerate(fuels):
         intervals = data.fuels[fuel].ordered()
@@ -1002,7 +1035,10 @@ def plot_building_diagnostic_combined(
             location=data.location,
             temperatures=temperatures,
         )
-        ax_ts = figure.add_subplot(outer[row, 0])
+        n_segments = len(fitted.segments)
+        panels = max(1, n_segments)
+        row_grid = outer[row, 0].subgridspec(1, 1 + panels, width_ratios=[1.6, *([1] * panels)])
+        ax_ts = figure.add_subplot(row_grid[0])
         plot_fuel_timeseries(
             fitted,
             intervals,
@@ -1011,9 +1047,8 @@ def plot_building_diagnostic_combined(
             y_floor=y_floor,
             show_fit_stats=True,
         )
-        n_segments = len(fitted.segments)
         if n_segments <= 1:
-            ax_dd = figure.add_subplot(outer[row, 1])
+            ax_dd = figure.add_subplot(row_grid[1])
             plot_fuel_fit_degree_days(
                 fitted,
                 interval_temps,
@@ -1024,8 +1059,7 @@ def plot_building_diagnostic_combined(
                 show_fit_stats=False,
             )
         else:
-            dd_outer = outer[row, 1].subgridspec(1, n_segments, wspace=0.35)
-            dd_axes = [figure.add_subplot(dd_outer[0, col]) for col in range(n_segments)]
+            dd_axes = [figure.add_subplot(row_grid[1 + col]) for col in range(n_segments)]
             plot_fuel_fit_degree_days(
                 fitted,
                 interval_temps,
@@ -1033,9 +1067,8 @@ def plot_building_diagnostic_combined(
                 prediction,
                 axes=dd_axes,
                 y_floor=y_floor,
-                show_fit_stats=row == 0,
+                show_fit_stats=False,
             )
 
-    figure.suptitle("Metered vs modeled: time series and degree-day fit", y=1.01, fontsize=13)
-    figure.tight_layout()
+    figure.suptitle("Metered vs modeled: time series and degree-day fit", fontsize=13)
     return figure

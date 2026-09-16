@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class GeoLocation(BaseModel):
@@ -38,3 +40,16 @@ class GeoLocation(BaseModel):
         default=None,
         description="Elevation in metres above sea level; improves interpolation.",
     )
+    timezone: str | None = None
+
+    @field_validator("timezone")
+    @classmethod
+    def _check_timezone(cls, value: str | None) -> str | None:
+        """Validate an explicitly supplied IANA timezone."""
+        if value is not None:
+            try:
+                ZoneInfo(value)
+            except ZoneInfoNotFoundError as error:
+                msg = f"Unknown IANA timezone: {value}."
+                raise ValueError(msg) from error
+        return value

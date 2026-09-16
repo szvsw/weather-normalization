@@ -17,7 +17,7 @@ plus a sum of these hinge terms, one column per breakpoint.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from enum import StrEnum
 
@@ -28,6 +28,7 @@ import pandas as pd
 from weather_normalization.exceptions import IntervalCoverageError
 from weather_normalization.models.config import DegreeDayMethod
 from weather_normalization.models.energy import DateInterval, MeterInterval, TemperatureUnit
+from weather_normalization.models.quality import QualityReport
 from weather_normalization.weather.provider import RHUM, TEMP_C, WeatherProvider
 
 #: A 1-D array of 64-bit floats.
@@ -90,6 +91,8 @@ class IntervalTemperatures:
     daily: list[FloatArray]
     mean_temp: FloatArray
     hourly_rhum: list[FloatArray] | None = None
+    intervals: list[DateInterval] = field(default_factory=list)
+    quality: QualityReport = field(default_factory=QualityReport)
 
     @property
     def n(self) -> int:
@@ -113,6 +116,13 @@ class IntervalTemperatures:
             mean_temp=self.mean_temp[chosen],
             hourly_rhum=(
                 [self.hourly_rhum[i] for i in chosen] if self.hourly_rhum is not None else None
+            ),
+            intervals=[self.intervals[i] for i in chosen] if self.intervals else [],
+            quality=QualityReport(
+                weather_coverage=[self.quality.weather_coverage[i] for i in chosen]
+                if self.quality.weather_coverage
+                else [],
+                weather_provenance=self.quality.weather_provenance,
             ),
         )
 
@@ -204,7 +214,9 @@ def _temperature_series(frame: pd.DataFrame, unit: TemperatureUnit) -> pd.Series
         raise ValueError(msg)
     celsius = np.asarray(frame[TEMP_C].to_numpy(), dtype=np.float64)
     values = convert_temperature(celsius, TemperatureUnit.CELSIUS, unit)
-    return pd.Series(values, index=pd.DatetimeIndex(frame.index))
+    return pd.Series(
+        np.where(np.isfinite(values), values, np.nan), index=pd.DatetimeIndex(frame.index)
+    )
 
 
 def _humidity_series(frame: pd.DataFrame) -> pd.Series | None:
@@ -255,6 +267,24 @@ def resolve_interval_temperatures(
     span_end = max(interval.end for interval in intervals)
     frame = _obtain_frame(provider, location, temperatures, span_start, span_end)
 
+    index = frame.index
+    if not isinstance(index, pd.DatetimeIndex) or index.hasnans or index.has_duplicates:
+        msg = "Weather requires unique, non-null datetime instants."
+        raise ValueError(msg)
+    offsets = (index - index.min()).total_seconds().to_numpy()
+    if np.any(np.mod(offsets, 3600) != 0):
+        msg = "Weather timestamps must follow an hourly grid (missing hours are allowed)."
+        raise ValueError(msg)
+    frame = frame.sort_index()
+    zone = getattr(location, "timezone", None)
+    if index.tz is not None and zone:
+        frame = frame.tz_convert(zone)
+    provenance = {str(k): str(v) for k, v in frame.attrs.items()}
+    provenance.setdefault(
+        "timezone", str(pd.DatetimeIndex(frame.index).tz or "naive local (caller supplied)")
+    )
+    quality = QualityReport(weather_provenance=provenance)
+
     temp_series = _temperature_series(frame, temperature_unit)
     daily_series = temp_series.resample("1D").mean()
     humidity_series = _humidity_series(frame)
@@ -268,22 +298,24 @@ def resolve_interval_temperatures(
     temp_index = pd.DatetimeIndex(temp_series.index)
     daily_index = pd.DatetimeIndex(daily_series.index)
     for interval in intervals:
-        start_ts = pd.Timestamp(interval.start)
-        end_ts = pd.Timestamp(interval.end)
+        start_ts = pd.Timestamp(interval.start, tz=temp_index.tz)
+        end_ts = pd.Timestamp(interval.end, tz=temp_index.tz)
 
         hour_mask = (temp_index >= start_ts) & (temp_index < end_ts)
         hour_values = np.asarray(temp_series.to_numpy()[hour_mask], dtype=np.float64)
-        hour_values = hour_values[~np.isnan(hour_values)]
+        hour_values = hour_values[np.isfinite(hour_values)]
         if hour_values.size == 0:
             raise IntervalCoverageError(interval.start, interval.end)
 
         day_mask = (daily_index >= start_ts) & (daily_index < end_ts)
         day_values = np.asarray(daily_series.to_numpy()[day_mask], dtype=np.float64)
-        day_values = day_values[~np.isnan(day_values)]
+        day_values = day_values[np.isfinite(day_values)]
         if day_values.size == 0:
             raise IntervalCoverageError(interval.start, interval.end)
 
         hourly.append(hour_values)
+        expected = len(pd.date_range(start_ts, end_ts, freq="h", inclusive="left"))
+        quality.weather_coverage.append(hour_values.size / expected)
         daily.append(day_values)
         means.append(float(hour_values.mean()))
         days.append(float(interval.days))
@@ -298,6 +330,8 @@ def resolve_interval_temperatures(
         daily=daily,
         mean_temp=np.array(means),
         hourly_rhum=rhum,
+        intervals=list(intervals),
+        quality=quality,
     )
 
 
@@ -307,6 +341,7 @@ def degree_days(
     *,
     heating: bool,
     method: DegreeDayMethod,
+    power: int = 1,
 ) -> FloatArray:
     """Compute day-normalized degree days at a single balance point.
 
@@ -316,6 +351,7 @@ def degree_days(
         heating (bool): ``True`` for heating degree days (``max(base - T, 0)``),
             ``False`` for cooling degree days (``max(T - base, 0)``).
         method (DegreeDayMethod): Whether to average over hours or daily means.
+        power (int): Stress moment, one for ordinary degree days or two for squared stress.
 
     Returns:
         FloatArray: Day-normalized degree days, one value per interval.
@@ -324,7 +360,7 @@ def degree_days(
     out = np.empty(interval_temps.n, dtype=np.float64)
     for index, values in enumerate(samples):
         diff = (base - values) if heating else (values - base)
-        out[index] = float(np.maximum(diff, 0.0).mean())
+        out[index] = float((np.maximum(diff, 0.0) ** power).mean())
     return out
 
 
@@ -334,6 +370,8 @@ def build_design_matrix(
     cooling_breakpoints: Sequence[float],
     *,
     method: DegreeDayMethod,
+    quadratic_heating: bool = False,
+    quadratic_cooling: bool = False,
 ) -> FloatArray:
     """Build the design matrix for a change-point model.
 
@@ -346,6 +384,8 @@ def build_design_matrix(
         heating_breakpoints (Sequence[float]): Heating balance points.
         cooling_breakpoints (Sequence[float]): Cooling balance points.
         method (DegreeDayMethod): Degree-day aggregation method.
+        quadratic_heating (bool): Append squared heating stress.
+        quadratic_cooling (bool): Append squared cooling stress.
 
     Returns:
         FloatArray: A ``(n_intervals, 1 + n_heating + n_cooling)`` matrix.
@@ -355,6 +395,18 @@ def build_design_matrix(
         columns.append(degree_days(interval_temps, base, heating=True, method=method))
     for base in cooling_breakpoints:
         columns.append(degree_days(interval_temps, base, heating=False, method=method))
+    if quadratic_heating:
+        columns.append(
+            degree_days(
+                interval_temps, heating_breakpoints[0], heating=True, method=method, power=2
+            )
+        )
+    if quadratic_cooling:
+        columns.append(
+            degree_days(
+                interval_temps, cooling_breakpoints[0], heating=False, method=method, power=2
+            )
+        )
     return np.column_stack(columns)
 
 

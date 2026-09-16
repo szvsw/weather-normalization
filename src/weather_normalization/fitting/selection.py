@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from itertools import product
 
 import numpy as np
 
@@ -23,9 +24,12 @@ from weather_normalization.fitting.changepoint import (
     fit_free,
 )
 from weather_normalization.fitting.noise import estimate_noise
+from weather_normalization.fitting.validation import fold_indices, precision_weights
 from weather_normalization.models.config import (
     BalancePointMode,
+    FitWeighting,
     FuelModelConfig,
+    ResponseForm,
     SelectionCriterion,
 )
 from weather_normalization.models.energy import EnergyUnit, FuelType, TemperatureUnit
@@ -38,6 +42,7 @@ from weather_normalization.models.fitted import (
     WeatherIdentifiabilityDiagnostic,
     WeatherIdentifiabilityStatus,
 )
+from weather_normalization.models.quality import WeatherSupport
 from weather_normalization.weather.degree_days import (
     FloatArray,
     IntervalTemperatures,
@@ -143,7 +148,20 @@ def _enumerate_specs(config: FuelModelConfig) -> list[ModelSpec]:
                 )
             else:
                 specs.append(ModelSpec(n_heating, n_cooling, shared=False))
-    return specs
+    expanded = []
+    for spec in specs:
+
+        def choices(form: ResponseForm, count: int) -> tuple[bool, ...]:
+            if count != 1 or form == ResponseForm.LINEAR:
+                return (False,)
+            return (False, True) if form == ResponseForm.AUTO else (True,)
+
+        for qh, qc in product(
+            choices(config.heating_response, spec.n_heating),
+            choices(config.cooling_response, spec.n_cooling),
+        ):
+            expanded.append(ModelSpec(spec.n_heating, spec.n_cooling, spec.shared, qh, qc))
+    return expanded
 
 
 def _fit_spec(
@@ -166,6 +184,7 @@ def _fit_spec(
     balance_point = config.balance_point
     method = config.degree_day_method
     nonnegative = config.nonnegative
+    weights = precision_weights(interval_temps, config.weighting)
 
     if balance_point.mode == BalancePointMode.FIXED:
         heating = (
@@ -185,24 +204,33 @@ def _fit_spec(
             cooling,
             method=method,
             nonnegative=nonnegative,
-            spec=ModelSpec(len(heating), len(cooling), shared=False),
+            spec=spec,
+            weights=weights,
         )
 
     if spec.n_free_breakpoints == 0:
         return fit_fixed(
-            interval_temps, target, [], [], method=method, nonnegative=nonnegative, spec=spec
+            interval_temps,
+            target,
+            [],
+            [],
+            method=method,
+            nonnegative=nonnegative,
+            spec=spec,
+            weights=weights,
         )
 
     return fit_free(
         interval_temps,
         target,
         spec,
-        lower=balance_point.lower,
-        upper=balance_point.upper,
-        step=balance_point.step,
+        lower=float(balance_point.lower if balance_point.lower is not None else 50),
+        upper=float(balance_point.upper if balance_point.upper is not None else 75),
+        step=float(balance_point.step if balance_point.step is not None else 1),
         method=method,
         nonnegative=nonnegative,
         enforce_order=config.enforce_heating_le_cooling,
+        weights=weights,
     )
 
 
@@ -257,42 +285,41 @@ def _cv_rmse(
     Returns:
         float: Out-of-sample CV(RMSE) in percent, or infinity if not estimable.
     """
-    n = int(target.size)
-    folds = min(max(config.cv_folds, 2), n)
-    assignments = np.arange(n) % folds
     minimum_train = spec.n_coefficients + spec.n_free_breakpoints + 1
-
-    squared_errors: list[float] = []
-    for fold in range(folds):
-        test_mask = assignments == fold
-        train_indices = np.where(~test_mask)[0]
-        test_indices = np.where(test_mask)[0]
-        if train_indices.size < minimum_train or test_indices.size == 0:
-            continue
-        train_fit = _fit_spec(
-            interval_temps.select(train_indices.tolist()),
-            target[train_indices],
-            spec,
-            config,
-        )
-        coefficients = np.array(
-            [train_fit.baseload, *train_fit.heating_slopes, *train_fit.cooling_slopes],
-            dtype=np.float64,
-        )
+    errors: list[float] = []
+    test_weights: list[float] = []
+    for train_indices, test_indices in fold_indices(
+        interval_temps, config.cv_strategy, config.cv_folds
+    ):
+        if len(train_indices) < minimum_train:
+            return math.inf
+        train = interval_temps.select(train_indices)
+        try:
+            fitted = _fit_spec(train, target[train_indices], spec, config)
+        except ValueError:
+            return math.inf
+        test = interval_temps.select(test_indices)
         design = build_design_matrix(
-            interval_temps.select(test_indices.tolist()),
-            train_fit.heating_breakpoints,
-            train_fit.cooling_breakpoints,
+            test,
+            fitted.heating_breakpoints,
+            fitted.cooling_breakpoints,
             method=config.degree_day_method,
+            quadratic_heating=spec.quadratic_heating,
+            quadratic_cooling=spec.quadratic_cooling,
         )
-        predictions = design @ coefficients
-        squared_errors.extend(((target[test_indices] - predictions) ** 2).tolist())
-
-    if not squared_errors:
-        return math.inf
-    rmse = math.sqrt(float(np.mean(squared_errors)))
-    mean = float(target.mean())
-    return 100.0 * rmse / mean if mean > 0 else math.inf
+        errors.extend(((target[test_indices] - design @ fitted.coefficients()) ** 2).tolist())
+        weights = (
+            test.days / train.days.mean()
+            if config.weighting == FitWeighting.DURATION
+            else np.ones(test.n)
+        )
+        test_weights.extend(weights.tolist())
+    mean = float(np.average(target, weights=precision_weights(interval_temps, config.weighting)))
+    return (
+        100 * math.sqrt(float(np.average(errors, weights=test_weights))) / mean
+        if mean > 0
+        else math.inf
+    )
 
 
 def _score(
@@ -319,7 +346,7 @@ def _score(
     if k >= n:
         return math.inf
 
-    variance = max(fit.rss / n, _MIN_VARIANCE)
+    variance = max(fit.weighted_rss / n, _MIN_VARIANCE)
     log_likelihood_term = n * math.log(variance)
     criterion = config.selection_criterion
 
@@ -330,7 +357,10 @@ def _score(
     if criterion == SelectionCriterion.BIC:
         return log_likelihood_term + k * math.log(n)
     if criterion == SelectionCriterion.ADJUSTED_R2:
-        return -gof.adjusted_r2
+        weights = precision_weights(interval_temps, config.weighting)
+        mean = float(np.average(target, weights=weights))
+        tss = float(np.sum(weights * (target - mean) ** 2))
+        return -(1 - fit.weighted_rss / tss * (n - 1) / (n - k)) if tss > 0 else 0.0
     return _cv_rmse(interval_temps, target, fit.spec, config)
 
 
@@ -342,9 +372,9 @@ def _form_label(fit: ChangePointFit) -> str:
         return "baseload-only"
     parts: list[str] = []
     if n_heating:
-        parts.append(f"{n_heating} heating")
+        parts.append(f"{n_heating} heating" + (" quadratic" if fit.spec.quadratic_heating else ""))
     if n_cooling:
-        parts.append(f"{n_cooling} cooling")
+        parts.append(f"{n_cooling} cooling" + (" quadratic" if fit.spec.quadratic_cooling else ""))
     label = ", ".join(parts)
     if fit.spec.is_shared_pair:
         label = f"{label} (shared)"
@@ -396,13 +426,13 @@ def _required_rss_reduction_pct(
     criterion: SelectionCriterion,
 ) -> float | None:
     """Estimate RSS reduction needed for a weather form to beat baseload."""
-    if baseline is None or weather is None or baseline.fit.rss <= 0.0:
+    if baseline is None or weather is None or baseline.fit.weighted_rss <= 0.0:
         return None
     penalty = _penalty_term(n, weather.fit.n_free_parameters, criterion)
     if penalty is None:
         return None
     required_rss = n * math.exp((baseline.score - penalty) / n)
-    reduction = 100.0 * (1.0 - required_rss / baseline.fit.rss)
+    reduction = 100.0 * (1.0 - required_rss / baseline.fit.weighted_rss)
     return max(0.0, min(100.0, reduction))
 
 
@@ -410,9 +440,9 @@ def _achieved_rss_reduction_pct(
     baseline: ScoredFit | None, weather: ScoredFit | None
 ) -> float | None:
     """Return RSS reduction of the best weather candidate versus baseload."""
-    if baseline is None or weather is None or baseline.fit.rss <= 0.0:
+    if baseline is None or weather is None or baseline.fit.weighted_rss <= 0.0:
         return None
-    reduction = 100.0 * (1.0 - weather.fit.rss / baseline.fit.rss)
+    reduction = 100.0 * (1.0 - weather.fit.weighted_rss / baseline.fit.weighted_rss)
     return max(0.0, min(100.0, reduction))
 
 
@@ -433,12 +463,15 @@ def _detectable_slopes(
     Columns are considered individually; covariance and breakpoint uncertainty
     are not included, so this is not a calibrated confidence interval.
     """
-    if weather is None:
+    if weather is None or weather.fit.spec.quadratic_heating or weather.fit.spec.quadratic_cooling:
         return None, None, None, False
 
     noise_source = baseline if baseline is not None else weather
-    sigma = noise_source.gof.rmse
-    mean = float(target.mean())
+    weights = precision_weights(interval_temps, config.weighting)
+    sigma = math.sqrt(
+        noise_source.fit.weighted_rss / max(target.size - noise_source.fit.n_free_parameters, 1)
+    )
+    mean = float(np.average(target, weights=weights))
     design = build_design_matrix(
         interval_temps,
         weather.fit.heating_breakpoints,
@@ -457,7 +490,9 @@ def _detectable_slopes(
     for index in range(weather_matrix.shape[1]):
         column = weather_matrix[:, index]
         weather_range = float(column.max() - column.min())
-        centered_norm = float(np.linalg.norm(column - column.mean()))
+        centered_norm = float(
+            np.sqrt(np.sum(weights * (column - np.average(column, weights=weights)) ** 2))
+        )
         if weather_range < minimum_range or centered_norm <= 0.0:
             continue
         detectable_slope = _DETECTABILITY_Z * sigma / centered_norm
@@ -533,11 +568,23 @@ def _identifiability_diagnostic(
         key=lambda candidate: candidate.score,
         default=None,
     )
+    linear_weather = min(
+        (
+            candidate
+            for candidate in candidates
+            if _is_weather_fit(candidate.fit)
+            and not candidate.fit.spec.quadratic_heating
+            and not candidate.fit.spec.quadratic_cooling
+        ),
+        key=lambda candidate: candidate.score,
+        default=None,
+    )
+    nonlinear_selected = selected.fit.spec.quadratic_heating or selected.fit.spec.quadratic_cooling
     heating_slope, cooling_slope, weather_swing_pct, has_weather_range = _detectable_slopes(
         interval_temps=interval_temps,
         target=target,
         baseline=best_baseload,
-        weather=best_weather,
+        weather=None if nonlinear_selected else linear_weather,
         config=config,
         temperature_unit=temperature_unit,
     )
@@ -583,11 +630,23 @@ def _segments_from_fit(fit: ChangePointFit) -> list[Segment]:
         list[Segment]: Heating segments followed by cooling segments.
     """
     segments = [
-        Segment(kind=SegmentKind.HEATING, balance_point=bp, slope=slope)
+        Segment(
+            kind=SegmentKind.HEATING,
+            balance_point=bp,
+            slope=slope,
+            quadratic_coefficient=fit.quadratic_heating,
+            quadratic=fit.spec.quadratic_heating,
+        )
         for bp, slope in zip(fit.heating_breakpoints, fit.heating_slopes, strict=True)
     ]
     segments.extend(
-        Segment(kind=SegmentKind.COOLING, balance_point=bp, slope=slope)
+        Segment(
+            kind=SegmentKind.COOLING,
+            balance_point=bp,
+            slope=slope,
+            quadratic_coefficient=fit.quadratic_cooling,
+            quadratic=fit.spec.quadratic_cooling,
+        )
         for bp, slope in zip(fit.cooling_breakpoints, fit.cooling_slopes, strict=True)
     )
     return segments
@@ -617,16 +676,21 @@ def select_fit(
         ConfigurationError: If no candidate satisfying required weather terms
             can be scored with the supplied observations and criterion.
     """
+    config = config.model_copy(
+        update={"balance_point": config.balance_point.resolved(temperature_unit)}
+    )
     n = int(target.size)
     if n < _MIN_OBSERVATIONS:
         raise InsufficientDataError(n, _MIN_OBSERVATIONS)
 
     best: ScoredFit | None = None
     candidates: list[ScoredFit] = []
+    rejected: list[str] = []
     for spec in _enumerate_specs(config):
         try:
             fit = _fit_spec(interval_temps, target, spec, config)
-        except ValueError:
+        except ValueError as error:
+            rejected.append(str(error))
             continue
         gof = _goodness_of_fit(fit, target)
         score = _score(fit, gof, interval_temps, target, config)
@@ -634,7 +698,17 @@ def select_fit(
             continue
         candidate = ScoredFit(fit=fit, gof=gof, score=score)
         candidates.append(candidate)
-        if best is None or score < best.score:
+        if (
+            best is None
+            or (
+                score < best.score
+                and not math.isclose(score, best.score, abs_tol=1e-8, rel_tol=1e-10)
+            )
+            or (
+                math.isclose(score, best.score, abs_tol=1e-8, rel_tol=1e-10)
+                and fit.n_free_parameters < best.fit.n_free_parameters
+            )
+        ):
             best = candidate
 
     if best is None:
@@ -652,6 +726,7 @@ def select_fit(
             [],
             method=config.degree_day_method,
             nonnegative=config.nonnegative,
+            weights=precision_weights(interval_temps, config.weighting),
         )
         best = ScoredFit(
             fit=fallback,
@@ -668,6 +743,7 @@ def select_fit(
         config=config,
         temperature_unit=temperature_unit,
     )
+    diagnostic.rejected_candidates = sorted(set(rejected))
     return ScoredFit(
         fit=best.fit,
         gof=best.gof,
@@ -698,6 +774,9 @@ def fit_fuel(
     Returns:
         FittedFuelModel: The selected, serializable fitted model.
     """
+    config = config.model_copy(
+        update={"balance_point": config.balance_point.resolved(temperature_unit)}
+    )
     selected = select_fit(interval_temps, target, config, temperature_unit=temperature_unit)
     fit = selected.fit
 
@@ -708,13 +787,41 @@ def fit_fuel(
         method=config.degree_day_method,
     )
     noise = estimate_noise(
-        fit.residuals,
+        fit.residuals * np.sqrt(precision_weights(interval_temps, config.weighting)),
         regimes,
         mode=config.noise,
         n_parameters=fit.n_free_parameters,
     )
 
+    design = build_design_matrix(
+        interval_temps,
+        fit.heating_breakpoints,
+        fit.cooling_breakpoints,
+        method=config.degree_day_method,
+        quadratic_heating=fit.spec.quadratic_heating,
+        quadratic_cooling=fit.spec.quadratic_cooling,
+    )
+    weights = precision_weights(interval_temps, config.weighting)
+    mean = float(np.average(target, weights=weights))
+    weighted_rmse = math.sqrt(fit.weighted_rss / max(target.size - fit.n_free_parameters, 1))
     return FittedFuelModel(
+        resolved_config=config,
+        weighting=config.weighting,
+        mean_training_days=float(interval_temps.days.mean()),
+        weighted_diagnostics={
+            "rss": fit.weighted_rss,
+            "rmse": weighted_rmse,
+            "cvrmse": 100 * weighted_rmse / mean if mean > 0 else None,
+        },
+        observed_total=float(target @ interval_temps.days),
+        fitted_total=float(fit.fitted_values @ interval_temps.days),
+        total_error=float((fit.fitted_values - target) @ interval_temps.days),
+        weather_support=WeatherSupport(
+            temperature_min=min(float(values.min()) for values in interval_temps.hourly),
+            temperature_max=max(float(values.max()) for values in interval_temps.hourly),
+            feature_min=design[:, 1:].min(axis=0).tolist(),
+            feature_max=design[:, 1:].max(axis=0).tolist(),
+        ),
         fuel=fuel,
         baseload=fit.baseload,
         segments=_segments_from_fit(fit),
